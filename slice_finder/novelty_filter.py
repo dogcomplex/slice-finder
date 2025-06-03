@@ -6,7 +6,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 class NoveltyFilter:
-    def __init__(self, novelty_threshold: float, embedding_dim: int, num_perm: int = 128):
+    def __init__(self, novelty_threshold: float, embedding_dim: int, num_perm: int = 128, lsh_candidate_similarity_threshold: float = 0.5):
         """
         Initializes the Novelty Filter using MinHashLSH with random projections.
         Args:
@@ -15,30 +15,30 @@ class NoveltyFilter:
                                      (1 - Jaccard similarity of MinHashes) is greater than this threshold.
             embedding_dim (int): Dimensionality of the input embeddings.
             num_perm (int): Number of permutations for MinHash, also used as the number of random projections.
+            lsh_candidate_similarity_threshold (float): Min Jaccard similarity for LSH to consider an item a candidate.
         """
-        self.novelty_threshold = novelty_threshold # This is τ_new from the requirements document
+        self.novelty_threshold = novelty_threshold # This is τ_new for the final decision
         self.embedding_dim = embedding_dim
         self.num_perm = num_perm
+        self.lsh_candidate_similarity_threshold = lsh_candidate_similarity_threshold
 
-        # LSH threshold is Jaccard SIMILARITY. If Jaccard < (1 - τ_new_distance), then it's novel.
-        # So, we set LSH to find candidates with Jaccard >= (1 - τ_new_distance).
-        # If nothing is found by LSH, it implies all items are too dissimilar (novel).
-        lsh_similarity_threshold = 1.0 - self.novelty_threshold
-        if not (0 < lsh_similarity_threshold < 1):
-            logger.warning(f"LSH similarity threshold {lsh_similarity_threshold:.4f} (derived from novelty_threshold {self.novelty_threshold:.4f}) is outside (0,1). Adjusting to be within a safe range. This might affect LSH performance or accuracy. Consider revising novelty_threshold.")
-            lsh_similarity_threshold = max(0.01, min(0.99, lsh_similarity_threshold))
+        # Validate and use the direct LSH candidate similarity threshold
+        if not (0 < self.lsh_candidate_similarity_threshold < 1):
+            logger.warning(f"Configured LSH candidate similarity threshold {self.lsh_candidate_similarity_threshold:.4f} is outside (0,1). Adjusting to be within a safe range (0.01-0.99).")
+            self.lsh_candidate_similarity_threshold = max(0.01, min(0.99, self.lsh_candidate_similarity_threshold))
         
-        self.lsh = MinHashLSH(threshold=lsh_similarity_threshold, num_perm=self.num_perm)
+        self.lsh = MinHashLSH(threshold=self.lsh_candidate_similarity_threshold, num_perm=self.num_perm)
         
         # Generate random projection vectors
         # These vectors are used to convert dense embeddings into binary fingerprints
         self.random_projections = np.random.randn(self.num_perm, self.embedding_dim)
         
         self.known_cluster_minhashes = {} # Stores cluster_id -> MinHash object for its centroid
+        self.known_centroids_expanded = {} # Stores cluster_id -> full centroid vector for precise Jaccard
 
         logger.info(f"NoveltyFilter (LSH with Random Projections) initialized:")
-        logger.info(f"  Novelty Distance Threshold (τ_new): {self.novelty_threshold:.4f}")
-        logger.info(f"  LSH Jaccard Similarity Threshold for candidacy: {lsh_similarity_threshold:.4f}")
+        logger.info(f"  Novelty Distance Threshold (τ_new for final decision): {self.novelty_threshold:.4f}")
+        logger.info(f"  LSH Jaccard Similarity Threshold for candidacy: {self.lsh.threshold:.4f} (from lsh_candidate_similarity_threshold: {self.lsh_candidate_similarity_threshold:.4f})")
         logger.info(f"  Embedding Dimension: {self.embedding_dim}")
         logger.info(f"  Number of Permutations/Projections: {self.num_perm}")
 
@@ -68,26 +68,63 @@ class NoveltyFilter:
             m.update(feature)
         return m
 
-    def add_cluster_centroid(self, cluster_id: str, centroid_embedding: np.ndarray):
+    def add_cluster_centroid(self, cluster_id: str, centroid_vector: np.ndarray):
         """
-        Adds a cluster's centroid embedding to the LSH index.
-        Args:
-            cluster_id (str): The unique identifier for the cluster.
-            centroid_embedding (np.ndarray): The embedding vector of the cluster's centroid.
+        Adds a cluster's centroid to the LSH index and the expanded centroid cache.
+        If the cluster_id already exists, its vector in the expanded cache is updated,
+        and its entry in known_cluster_minhashes is updated with the new MinHash.
+        Its MinHash in the LSH index is NOT updated if the key already exists (LSH for candidacy).
         """
-        minhash = self._create_minhash(centroid_embedding)
-        if minhash is None:
-            logger.warning(f"Could not create MinHash for cluster {cluster_id}. Skipping add.")
-            return
+        if centroid_vector.ndim == 1:
+            centroid_vector = centroid_vector.reshape(1, -1)
         
-        if cluster_id in self.known_cluster_minhashes:
-            logger.debug(f"Updating MinHash for existing cluster {cluster_id} in LSH.")
-        else:
-            logger.debug(f"Adding new cluster {cluster_id} to LSH.")
+        minhash = self._calculate_minhash(centroid_vector)
+        if minhash is None:
+            logger.warning(f"Could not create MinHash for cluster {cluster_id}. Skipping add/update.")
+            return
 
-        self.lsh.insert(cluster_id, minhash) 
+        # Always update the expanded centroid vector for accurate Jaccard calculation later
+        self.known_centroids_expanded[cluster_id] = centroid_vector[0]
+        # Always update the known_cluster_minhashes with the latest minhash
         self.known_cluster_minhashes[cluster_id] = minhash
-        logger.info(f"Added/Updated cluster {cluster_id} in NoveltyFilter. Total known clusters: {len(self.known_cluster_minhashes)}")
+        
+        if cluster_id not in self.lsh.keys: # Check if key already exists in LSH
+            logger.debug(f"Adding new cluster {cluster_id} to LSH, expanded cache, and MinHash cache.")
+            self.lsh.insert(cluster_id, minhash)
+        else:
+            # Key already exists in LSH. We've updated its expanded vector and its entry in known_cluster_minhashes.
+            # LSH structure itself retains the original MinHash for this key (LSH for candidacy).
+            logger.debug(f"Cluster {cluster_id} already in LSH. Updated its vector in expanded cache and its entry in MinHash cache. LSH MinHash not changed.")
+
+    def _calculate_minhash(self, embedding_vector: np.ndarray) -> MinHash | None:
+        """Calculates the MinHash for a given embedding vector."""
+        if embedding_vector.ndim == 1:
+            embedding_vector = embedding_vector.reshape(1, -1)
+        
+        if embedding_vector.shape[1] != self.embedding_dim:
+            logger.error(f"Embedding dimension {embedding_vector.shape[1]} does not match expected {self.embedding_dim}. Cannot create MinHash.")
+            return None
+        
+        # Project the embedding onto the random vectors
+        projected_vector = np.dot(self.random_projections, embedding_vector.T)
+        
+        # Convert to a binary hash (1 if > 0, else 0)
+        # Ensure binary_fingerprint is a 1D boolean array
+        binary_fingerprint = (projected_vector.flatten() > 0) 
+        
+        m = MinHash(num_perm=self.num_perm)
+        active_features_count = 0
+        for i, is_active in enumerate(binary_fingerprint):
+            if is_active: # Only add features for 'active' bits (projection > 0)
+                feature = f"feat_{i}".encode('utf-8') # Feature is the dimension index
+                m.update(feature)
+                active_features_count += 1
+        
+        if active_features_count == 0:
+            logger.debug(f"Calculated MinHash is empty (all projections <= 0 or no active features). Embedding vector (first 3): {embedding_vector[0, :3] if embedding_vector.size > 0 else 'N/A'}")
+        else:
+            logger.debug(f"Calculated MinHash with {active_features_count} active features. First 3 embedding values: {embedding_vector[0, :3] if embedding_vector.size > 0 else 'N/A'}")
+        return m
 
     def check_novelty(self, frame_embedding: np.ndarray) -> tuple[bool, str | None, float | None]:
         """
@@ -97,11 +134,12 @@ class NoveltyFilter:
             nearest_cluster_id (str | None): ID of the most similar cluster if not novel, else None.
             min_distance (float | None): The distance (1 - Jaccard) to the nearest cluster. None if no clusters or error.
         """
-        if not self.known_cluster_minhashes:
-            logger.debug("No known cluster centroids. Frame is considered novel by default.")
+        # Use known_cluster_minhashes as the source of truth for existing clusters for this check
+        if not self.known_cluster_minhashes: 
+            logger.debug("No known cluster centroids in known_cluster_minhashes. Frame is considered novel by default.")
             return True, None, None 
             
-        query_minhash = self._create_minhash(frame_embedding)
+        query_minhash = self._calculate_minhash(frame_embedding) # Corrected method name
         if query_minhash is None:
             logger.warning("Could not create MinHash for query embedding. Assuming novel.")
             return True, None, None
@@ -122,7 +160,22 @@ class NoveltyFilter:
         for cluster_id in candidate_cluster_ids:
             if cluster_id in self.known_cluster_minhashes:
                 cluster_minhash = self.known_cluster_minhashes[cluster_id]
-                jaccard_similarity = query_minhash.jaccard(cluster_minhash)
+                
+                # Debug: Log cardinalities
+                query_cardinality = query_minhash.count()
+                cluster_cardinality = cluster_minhash.count()
+                logger.debug(f"  Comparing with {cluster_id}: Query MinHash card={query_cardinality}, Cluster MinHash card={cluster_cardinality}")
+
+                if query_cardinality == 0 or cluster_cardinality == 0:
+                    logger.warning(f"  MinHash for query or cluster {cluster_id} is empty. Cannot compute Jaccard. Treating as max distance.")
+                    jaccard_similarity = 0.0 # Leads to distance = 1.0
+                else:
+                    jaccard_similarity = query_minhash.jaccard(cluster_minhash)
+                
+                if not (0.0 <= jaccard_similarity <= 1.0):
+                    logger.error(f"  !!! Jaccard similarity for {cluster_id} is OUT OF BOUNDS: {jaccard_similarity:.4f}. Clamping to 0.0 (max distance).")
+                    jaccard_similarity = 0.0 # Treat as maximally dissimilar if out of bounds
+                
                 distance = 1.0 - jaccard_similarity
                 logger.debug(f"  Comparing with candidate {cluster_id}: Jaccard Sim = {jaccard_similarity:.4f}, Dist = {distance:.4f}")
                 if distance < min_observed_distance:

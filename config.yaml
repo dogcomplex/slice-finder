@@ -9,7 +9,7 @@ preprocess_json_path: "models/siglip_preprocess.json"
 embedding_dim: 768
 
 # Novelty Filter (LSH specific)
-novelty_threshold: 0.5  # τ_new (Moved here for grouping)
+novelty_threshold: 0.3  # τ_new (Moved here for grouping)
 novelty_filter_num_perm: 128 # Added for LSH configuration
 
 # Data Bus

@@ -2,6 +2,7 @@ __pycache__
 .pytest_cache
 
 PokemonRed.gb
+PokemonRed.gb.ram
 PokemonRed.gb.state
 red_gym_env.py
 run_pretrained_interactive.py
