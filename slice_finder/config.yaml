@@ -1,0 +1,51 @@
+vision_encoder:
+  model_path: "models/siglip_base.onnx" # Path to the ONNX model file
+  # The ONNX model google/siglip-base-patch16-384 outputs 256-dim embeddings
+  # embedding_dim: 256 # Original value
+  embedding_dim: 768 # Changed to match the actual model output
+  # Path to the preprocessing JSON file downloaded alongside the model
+  preprocess_json_path: "models/siglip_preprocess.json" 
+  # use_gpu: True # This setting is handled by ONNXRuntime provider selection
+
+# ... existing code ...
+novelty_filter:
+  lsh_threshold: 0.85 # Example, needs tuning
+  lsh_num_perm: 128   # Example, needs tuning
+
+clustering:
+  # Placeholder for MiniBatchKMeans or HDBSCAN parameters
+  # Example for MiniBatchKMeans
+  # n_clusters: 100 # If fixed number of clusters is desired, though online might not use this directly
+  # batch_size: 100
+  # max_no_improvement: 10
+  # reassignment_ratio: 0.01
+  pass # Add specific clustering params later
+
+slice_lifecycle_manager:
+  min_slice_size: 200 # M_min from requirements
+  min_purity: 0.95    # P_min from requirements
+  # tau_new: 0.7      # Novelty threshold for new slice (example, from LSH or other method)
+  # tau_merge: 0.9    # Similarity threshold for merging slices (example)
+  # N_merge: 10       # Consecutive frames for merge consideration (example)
+  # T_idle: 300       # Frames before cluster is considered idle (example)
+
+# Input/Output (example using ZeroMQ, can be changed)
+# streams:
+#   frame_input: "tcp://127.0.0.1:5555"
+#   slice_ready_output: "tcp://127.0.0.1:5556"
+#   slice_log_output: "tcp://127.0.0.1:5557"
+
+logging:
+  level: "INFO"
+  log_mosaic_interval: 1000 # frames
+  log_dir: "logs/slice_finder"
+
+checkpointing:
+  interval_seconds: 10
+  path: "checkpoints/slice_finder_state.pkl"
+
+# ... existing code ...
+# ... existing code ...
+# ... existing code ...
+# ... existing code ...
+# ... existing code ... 

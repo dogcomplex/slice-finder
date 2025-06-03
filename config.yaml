@@ -1,0 +1,44 @@
+merge_threshold: 0.8    # τ_merge
+min_slice_size: 10    # M_min (TEMPORARILY REDUCED FOR TESTING)
+purity_threshold: 0.95  # P_min
+idle_threshold: 10000   # T_idle (in frames)
+
+# Vision Encoder
+encoder_path: "models/siglip_base.onnx"
+preprocess_json_path: "models/siglip_preprocess.json"
+embedding_dim: 768
+
+# Novelty Filter (LSH specific)
+novelty_threshold: 0.5  # τ_new (Moved here for grouping)
+novelty_filter_num_perm: 128 # Added for LSH configuration
+
+# Data Bus
+stream_address: "tcp://127.0.0.1:15556"
+slice_info_pub_url: "tcp://127.0.0.1:15557"
+debug_viz_pub_url: "tcp://127.0.0.1:15558" # Added for visualization stream
+
+# Embedding service (optional, for Option A-2)
+embed_endpoint: null # e.g., "http://localhost:9000/embed"
+
+# Logging
+log_mosaic_interval: 1000 # frames
+checkpoint_interval: 10   # seconds
+
+# Input/Output
+force_input_resolution: null # e.g., "800x600"
+
+# Performance
+max_active_slices: 10000
+max_ram_gib: 4
+
+# Clustering settings (Option A: MiniBatchKMeans)
+clustering_method: 'minibatch_kmeans' # 'minibatch_kmeans' or 'hdbscan_incremental' (future)
+kmeans_n_clusters: 50                 # Number of clusters for MiniBatchKMeans
+kmeans_partial_fit_batch_size: 32     # Batch size for MiniBatchKMeans constructor (influences internal updates)
+kmeans_centroid_update_threshold: 0.01 # Euclidean distance; if centroid moves more, update NoveltyFilter
+
+# Slice Lifecycle Management (to be detailed further)
+# min_slice_size: 2000 (already defined above)
+# purity_threshold: 0.95 (already defined above)
+# idle_threshold_frames: 10000 (equivalent to 'idle_threshold' already defined above)
+# merge_threshold: 0.8 (already defined above) 

@@ -1,0 +1,37 @@
+[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33m    [100%][0m
+[33m============================== warnings summary ===============================[0m
+..\.venv\Lib\site-packages\sdl2\_internal.py:24
+  G:\LOKI\LOCUS\LOCUS\locus_hearth\.venv\Lib\site-packages\sdl2\_internal.py:24: UserWarning: Using SDL2 binaries from pysdl2-dll 2.32.0
+    warnings.warn(msg, warntype)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+[36m[1m=========================== short test summary info ===========================[0m
+[33mSKIPPED[0m [1] tests\test_capture_win.py:68: helpers.capture_win components not available or dependencies missing (e.g., mss, Pillow, pywin32, zmq)
+[33mSKIPPED[0m [1] tests\test_capture_win.py:85: helpers.capture_win components not available or dependencies missing (e.g., mss, Pillow, pywin32, zmq)
+[33mSKIPPED[0m [1] tests\test_capture_win.py:121: helpers.capture_win components not available or dependencies missing (e.g., mss, Pillow, pywin32, zmq)
+[33mSKIPPED[0m [1] tests\test_capture_win.py:128: helpers.capture_win components not available or dependencies missing (e.g., mss, Pillow, pywin32, zmq)
+[33mSKIPPED[0m [1] tests\test_capture_win.py:135: helpers.capture_win components not available or dependencies missing (e.g., mss, Pillow, pywin32, zmq)
+[33mSKIPPED[0m [1] tests\test_capture_win.py:156: helpers.capture_win components not available or dependencies missing (e.g., mss, Pillow, pywin32, zmq)
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:40: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:45: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:56: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:72: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:76: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:86: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:129: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:159: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:175: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:196: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:216: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:223: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_encoder_service.py:240: FastAPI TestClient or encoder_service.app not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:62: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:70: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:78: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:88: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:94: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:135: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:163: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:176: VisionEncoder or onnxruntime not available
+[33mSKIPPED[0m [1] tests\test_vision_encoder.py:194: VisionEncoder or onnxruntime not available
+[33m[32m41 passed[0m, [33m[1m28 skipped[0m, [33m[1m1 warning[0m[33m in 1.00s[0m[0m

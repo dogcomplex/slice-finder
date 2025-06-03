@@ -1,0 +1,224 @@
+from datasketch import MinHash, MinHashLSH
+import numpy as np
+import logging
+
+# Configure logging for the module
+logger = logging.getLogger(__name__)
+
+class NoveltyFilter:
+    def __init__(self, novelty_threshold: float, embedding_dim: int, num_perm: int = 128):
+        """
+        Initializes the Novelty Filter using MinHashLSH with random projections.
+        Args:
+            novelty_threshold (float): τ_new, the distance threshold for novelty.
+                                     A frame is novel if its minimum distance to an existing cluster centroid
+                                     (1 - Jaccard similarity of MinHashes) is greater than this threshold.
+            embedding_dim (int): Dimensionality of the input embeddings.
+            num_perm (int): Number of permutations for MinHash, also used as the number of random projections.
+        """
+        self.novelty_threshold = novelty_threshold # This is τ_new from the requirements document
+        self.embedding_dim = embedding_dim
+        self.num_perm = num_perm
+
+        # LSH threshold is Jaccard SIMILARITY. If Jaccard < (1 - τ_new_distance), then it's novel.
+        # So, we set LSH to find candidates with Jaccard >= (1 - τ_new_distance).
+        # If nothing is found by LSH, it implies all items are too dissimilar (novel).
+        lsh_similarity_threshold = 1.0 - self.novelty_threshold
+        if not (0 < lsh_similarity_threshold < 1):
+            logger.warning(f"LSH similarity threshold {lsh_similarity_threshold:.4f} (derived from novelty_threshold {self.novelty_threshold:.4f}) is outside (0,1). Adjusting to be within a safe range. This might affect LSH performance or accuracy. Consider revising novelty_threshold.")
+            lsh_similarity_threshold = max(0.01, min(0.99, lsh_similarity_threshold))
+        
+        self.lsh = MinHashLSH(threshold=lsh_similarity_threshold, num_perm=self.num_perm)
+        
+        # Generate random projection vectors
+        # These vectors are used to convert dense embeddings into binary fingerprints
+        self.random_projections = np.random.randn(self.num_perm, self.embedding_dim)
+        
+        self.known_cluster_minhashes = {} # Stores cluster_id -> MinHash object for its centroid
+
+        logger.info(f"NoveltyFilter (LSH with Random Projections) initialized:")
+        logger.info(f"  Novelty Distance Threshold (τ_new): {self.novelty_threshold:.4f}")
+        logger.info(f"  LSH Jaccard Similarity Threshold for candidacy: {lsh_similarity_threshold:.4f}")
+        logger.info(f"  Embedding Dimension: {self.embedding_dim}")
+        logger.info(f"  Number of Permutations/Projections: {self.num_perm}")
+
+    def _create_minhash(self, embedding: np.ndarray) -> MinHash | None:
+        """
+        Creates a MinHash from a dense embedding using random projections.
+        Projects the embedding onto random hyperplanes and uses the signs of these projections
+        to form a binary fingerprint, which is then MinHashed.
+        """
+        if embedding.ndim == 2 and embedding.shape[0] == 1: # Ensure it's a 1D vector
+            embedding = embedding.flatten()
+        
+        if embedding.shape[0] != self.embedding_dim:
+            logger.error(f"Embedding dimension {embedding.shape[0]} does not match expected {self.embedding_dim}. Cannot create MinHash.")
+            return None
+        
+        # Project the embedding onto the random vectors
+        projected_vector = np.dot(self.random_projections, embedding)
+        
+        # Convert to a binary hash (1 if > 0, else 0)
+        binary_fingerprint = (projected_vector > 0).astype(np.uint8)
+        
+        m = MinHash(num_perm=self.num_perm)
+        for i, bit in enumerate(binary_fingerprint):
+            # Create a unique feature string for each bit position and value
+            feature = f"p{i}_b{bit}".encode('utf-8')
+            m.update(feature)
+        return m
+
+    def add_cluster_centroid(self, cluster_id: str, centroid_embedding: np.ndarray):
+        """
+        Adds a cluster's centroid embedding to the LSH index.
+        Args:
+            cluster_id (str): The unique identifier for the cluster.
+            centroid_embedding (np.ndarray): The embedding vector of the cluster's centroid.
+        """
+        minhash = self._create_minhash(centroid_embedding)
+        if minhash is None:
+            logger.warning(f"Could not create MinHash for cluster {cluster_id}. Skipping add.")
+            return
+        
+        if cluster_id in self.known_cluster_minhashes:
+            logger.debug(f"Updating MinHash for existing cluster {cluster_id} in LSH.")
+        else:
+            logger.debug(f"Adding new cluster {cluster_id} to LSH.")
+
+        self.lsh.insert(cluster_id, minhash) 
+        self.known_cluster_minhashes[cluster_id] = minhash
+        logger.info(f"Added/Updated cluster {cluster_id} in NoveltyFilter. Total known clusters: {len(self.known_cluster_minhashes)}")
+
+    def check_novelty(self, frame_embedding: np.ndarray) -> tuple[bool, str | None, float | None]:
+        """
+        Checks if the given frame embedding is novel compared to known cluster centroids.
+        Returns: 
+            is_novel (bool): True if the frame is considered novel.
+            nearest_cluster_id (str | None): ID of the most similar cluster if not novel, else None.
+            min_distance (float | None): The distance (1 - Jaccard) to the nearest cluster. None if no clusters or error.
+        """
+        if not self.known_cluster_minhashes:
+            logger.debug("No known cluster centroids. Frame is considered novel by default.")
+            return True, None, None 
+            
+        query_minhash = self._create_minhash(frame_embedding)
+        if query_minhash is None:
+            logger.warning("Could not create MinHash for query embedding. Assuming novel.")
+            return True, None, None
+
+        candidate_cluster_ids = self.lsh.query(query_minhash)
+        logger.debug(f"LSH query for candidates returned: {candidate_cluster_ids}")
+
+        if not candidate_cluster_ids:
+            logger.debug("No candidates from LSH. Frame considered novel.")
+            # To provide a min_distance, we could compare against all known_cluster_minhashes, 
+            # but that would be slow and defeat the purpose of LSH for this specific return path.
+            # Returning None for distance here, as LSH didn't give a specific closest candidate.
+            return True, None, None 
+
+        min_observed_distance = float('inf')
+        most_similar_cluster_id = None
+        
+        for cluster_id in candidate_cluster_ids:
+            if cluster_id in self.known_cluster_minhashes:
+                cluster_minhash = self.known_cluster_minhashes[cluster_id]
+                jaccard_similarity = query_minhash.jaccard(cluster_minhash)
+                distance = 1.0 - jaccard_similarity
+                logger.debug(f"  Comparing with candidate {cluster_id}: Jaccard Sim = {jaccard_similarity:.4f}, Dist = {distance:.4f}")
+                if distance < min_observed_distance:
+                    min_observed_distance = distance
+                    most_similar_cluster_id = cluster_id
+            else:
+                logger.warning(f"Cluster ID {cluster_id} from LSH query not in known_cluster_minhashes. This shouldn't happen.")
+        
+        if most_similar_cluster_id is None:
+            # This implies LSH returned candidates, but none were in our known_cluster_minhashes dict (problematic)
+            # or min_observed_distance remained inf (e.g. error in Jaccard computation, though unlikely with MinHash objects)
+            logger.warning("LSH returned candidates, but no valid similar cluster found after Jaccard check. Assuming novel.")
+            return True, None, None
+
+        # Final novelty decision based on the minimum observed distance to a candidate
+        is_novel = min_observed_distance > self.novelty_threshold
+        
+        logger.debug(f"Novelty check result: Min Distance = {min_observed_distance:.4f} to cluster {most_similar_cluster_id}. Novelty Threshold (τ_new) = {self.novelty_threshold:.4f}. Is Novel = {is_novel}")
+
+        if is_novel:
+            return True, None, min_observed_distance # Still return distance even if novel
+        else:
+            return False, most_similar_cluster_id, min_observed_distance
+
+# Example Usage (for testing the module directly):
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(name)s - %(message)s')
+    logger.info("--- NoveltyFilter Test ---")
+
+    # Configurable parameters (these would come from config.yaml in the main app)
+    test_embedding_dim = 768 # Example: SigLIP base
+    test_novelty_threshold = 0.7 # τ_new: if distance > 0.7, it's novel
+    test_num_perm = 128
+
+    novelty_detector = NoveltyFilter(
+        novelty_threshold=test_novelty_threshold,
+        embedding_dim=test_embedding_dim,
+        num_perm=test_num_perm
+    )
+
+    # Create some dummy high-dimensional embeddings
+    # Cluster C1 centroid
+    centroid_c1 = np.random.rand(test_embedding_dim) * 2 - 1 
+    novelty_detector.add_cluster_centroid("C1", centroid_c1)
+
+    # Cluster C2 centroid (distinct from C1)
+    centroid_c2 = np.random.rand(test_embedding_dim) * 2 - 1
+    # Ensure it's somewhat different for a clearer test, though MinHash of projections handles similarity
+    centroid_c2[test_embedding_dim//2:] *= -1 
+    novelty_detector.add_cluster_centroid("C2", centroid_c2)
+
+    logger.info("\n--- Testing Queries ---")
+    # Query 1: An embedding very similar to C1
+    query_emb_like_c1 = centroid_c1 + np.random.randn(test_embedding_dim) * 0.01 # Small noise
+    is_novel, nearest_c, dist = novelty_detector.check_novelty(query_emb_like_c1)
+    logger.info(f"Query similar to C1: Novel = {is_novel}, Nearest = {nearest_c}, Distance = {dist if dist is not None else 'N/A'} (Expected: False, C1, low dist)")
+
+    # Query 2: A novel embedding (very different from C1 and C2)
+    query_emb_novel = np.random.rand(test_embedding_dim) * 5 - 2.5 # Different scale and offset
+    is_novel, nearest_c, dist = novelty_detector.check_novelty(query_emb_novel)
+    logger.info(f"Query novel: Novel = {is_novel}, Nearest = {nearest_c}, Distance = {dist if dist is not None else 'N/A'} (Expected: True, None or high dist)")
+
+    # Query 3: An embedding somewhat similar to C2
+    query_emb_like_c2 = centroid_c2 + np.random.randn(test_embedding_dim) * 0.05
+    is_novel, nearest_c, dist = novelty_detector.check_novelty(query_emb_like_c2)
+    logger.info(f"Query similar to C2: Novel = {is_novel}, Nearest = {nearest_c}, Distance = {dist if dist is not None else 'N/A'} (Expected: False, C2, low dist)")
+
+    # Query 4: An embedding that might be borderline
+    # Create by taking C1 and making it more different
+    query_emb_borderline = centroid_c1 + np.random.randn(test_embedding_dim) * 0.5 # Larger noise
+    is_novel, nearest_c, dist = novelty_detector.check_novelty(query_emb_borderline)
+    logger.info(f"Query borderline (vs C1, τ_new={test_novelty_threshold:.2f}): Novel = {is_novel}, Nearest = {nearest_c}, Distance = {dist if dist is not None else 'N/A'}")
+    
+    # Test with an empty LSH (first frame)
+    logger.info("\n--- Testing with empty LSH ---")
+    empty_novelty_detector = NoveltyFilter(
+        novelty_threshold=test_novelty_threshold,
+        embedding_dim=test_embedding_dim,
+        num_perm=test_num_perm
+    )
+    first_frame_emb = np.random.rand(test_embedding_dim)
+    is_novel, nearest_c, dist = empty_novelty_detector.check_novelty(first_frame_emb)
+    logger.info(f"First frame to empty detector: Novel = {is_novel}, Nearest = {nearest_c}, Distance = {dist} (Expected: True, None, None)")
+    empty_novelty_detector.add_cluster_centroid("C_first", first_frame_emb)
+    is_novel, nearest_c, dist = empty_novelty_detector.check_novelty(first_frame_emb) # Check same frame again
+    logger.info(f"Same first frame again: Novel = {is_novel}, Nearest = {nearest_c}, Distance = {dist if dist is not None else 'N/A'} (Expected: False, C_first, low dist)")
+
+    logger.info("\n--- Test adding duplicate cluster ID (should update) ---")
+    novelty_detector.add_cluster_centroid("C1", centroid_c1 + 0.1) # Update C1 slightly
+    is_novel, nearest_c, dist = novelty_detector.check_novelty(centroid_c1 + 0.11) # Query with slightly shifted C1
+    logger.info(f"Query near updated C1: Novel = {is_novel}, Nearest = {nearest_c}, Distance = {dist if dist is not None else 'N/A'}")
+
+    logger.info("\n--- Test with problematic embedding dim ---")
+    wrong_dim_embedding = np.random.rand(test_embedding_dim // 2)
+    minhash_wrong = novelty_detector._create_minhash(wrong_dim_embedding)
+    assert minhash_wrong is None, "MinHash should be None for wrong embedding dimension."
+    logger.info("Test for wrong embedding dimension in _create_minhash: Passed (MinHash was None)")
+
+    logger.info("NoveltyFilter test completed.")

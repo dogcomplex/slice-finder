@@ -1,0 +1,39 @@
+{
+    "slice_id": "C-Idle-1",
+    "parent": null,
+    "samples_train": [
+        6,
+        6,
+        7,
+        2,
+        3,
+        5,
+        9,
+        8
+    ],
+    "samples_validation": [
+        3,
+        8,
+        7,
+        5,
+        4,
+        4
+    ],
+    "hyper": {
+        "lr": 0.0001,
+        "epochs": 3
+    },
+    "schema_version": 4,
+    "cluster_stats": {
+        "count": 14,
+        "purity": 1.0,
+        "centroid_first_10": [
+            0.9001806974411011,
+            0.20018063485622406,
+            0.3001806139945984,
+            0.4001806080341339
+        ]
+    },
+    "emitted_at_frame_id": 9,
+    "manifest_version": 6
+}

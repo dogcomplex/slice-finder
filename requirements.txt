@@ -1,0 +1,27 @@
+numpy
+onnxruntime-gpu # For Option A embedding
+scikit-learn
+datasketch # For Option A novelty filter
+faiss-cpu # For Option B novelty filter (CPU version)
+# faiss-gpu # For Option B novelty filter (GPU version) - install if GPU is available and preferred
+hdbscan # For Option B clustering
+pyzmq # For ZMQ communication (alternative to Redis/NATS)
+# redis # For Redis Streams (Option B data bus)
+# nats-py # For NATS (Option B data bus)
+Pillow
+# mss # Primarily for Windows screen capture, consider alternatives for Linux if needed for helpers
+mss ; sys_platform == 'win32'
+pywin32 ; sys_platform == 'win32' # For Windows API access
+psutil # For process utilities
+fastapi # For encoder_service
+uvicorn # For encoder_service
+python-multipart # For FastAPI file uploads
+PyYAML # For config.yaml parsing
+pytest # For unit tests
+pytest-asyncio # For testing FastAPI async endpoints
+httpx # For testing FastAPI endpoints
+pyboy # For pyboy helper script and its tests
+# For image processing and display in visualize_slices.py
+opencv-python
+
+# For PyBoy frame capture helper 
