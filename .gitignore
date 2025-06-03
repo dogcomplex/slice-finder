@@ -1,8 +1,14 @@
 __pycache__
 .pytest_cache
 
+roms/
+output/
+tests/output_test_slices/
+SUMMARY/summaries/
+models/
+concats/
+
 PokemonRed.gb
 PokemonRed.gb.ram
 PokemonRed.gb.state
-red_gym_env.py
-run_pretrained_interactive.py
+TEST.txt
