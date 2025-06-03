@@ -56,16 +56,15 @@ def main(viz_sub_url: str):
                     frames_received = 0
                 
                 frame_id = payload.get("frame_id", "N/A")
-                png_bytes = payload.get("image_png")
+                png_bytes = payload.get("png_bytes")
                 
                 is_novel = payload.get("is_novel", False)
-                novelty_dist = payload.get("novelty_distance", -1.0)
-                nearest_novelty_cid = payload.get("nearest_novelty_cluster_id", "N/A")
+                novelty_dist = payload.get("lsh_frame_distance", -1.0)
+                nearest_novelty_cid = payload.get("lsh_nearest_cluster_id", "N/A")
                 assigned_km_cid = payload.get("assigned_kmeans_cluster_id", "N/A")
                 
                 slice_cand_id = payload.get("slice_candidate_id", "N/A")
                 slice_cand_count = payload.get("slice_candidate_sample_count", 0)
-                slice_cand_min_size = payload.get("slice_candidate_min_size", 0)
                 manifest_emitted = payload.get("manifest_emitted_this_frame", False)
 
                 if png_bytes:
@@ -98,13 +97,13 @@ def main(viz_sub_url: str):
                         novelty_status_text = f"Novelty: {'YES' if is_novel else 'NO'}"
                         novelty_status_color = (0, 255, 0) if not is_novel else (0, 0, 255) # Green if not novel, Red if novel
                         y_offset += draw_text_with_bg(display_image, novelty_status_text, (10, y_offset), font_scale, font_thickness, novelty_status_color, bg_color)
-                        y_offset += draw_text_with_bg(display_image, f"  Dist: {novelty_dist:.4f}, NearLSH: {nearest_novelty_cid}", (10, y_offset), font_scale, font_thickness, text_color, bg_color)
+                        y_offset += draw_text_with_bg(display_image, f"  LSH Dist: {novelty_dist:.4f}, NearLSH: {nearest_novelty_cid}", (10, y_offset), font_scale, font_thickness, text_color, bg_color)
 
                         y_offset += draw_text_with_bg(display_image, f"KMeans Cluster: {assigned_km_cid}", (10, y_offset), font_scale, font_thickness, text_color, bg_color)
                         
                         if slice_cand_id != "N/A" and slice_cand_id is not None:
                             y_offset += draw_text_with_bg(display_image, f"Slice Candidate: {slice_cand_id}", (10, y_offset), font_scale, font_thickness, text_color, bg_color)
-                            y_offset += draw_text_with_bg(display_image, f"  Samples: {slice_cand_count}/{slice_cand_min_size}", (10, y_offset), font_scale, font_thickness, text_color, bg_color)
+                            y_offset += draw_text_with_bg(display_image, f"  Samples: {slice_cand_count}", (10, y_offset), font_scale, font_thickness, text_color, bg_color)
                         
                         if manifest_emitted:
                             manifest_text = "MANIFEST EMITTED!"
@@ -118,7 +117,7 @@ def main(viz_sub_url: str):
                     else:
                         print(f"Frame {frame_id}: Failed to decode image for display.")
                 else:
-                    print(f"Frame {frame_id}: No image_png data in payload.")
+                    print(f"Frame {frame_id}: No png_bytes data in payload.")
             
             except zmq.Again: # No message received yet
                 time.sleep(0.001) # Short sleep to prevent busy-waiting and allow window events

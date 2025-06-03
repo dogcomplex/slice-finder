@@ -38,7 +38,7 @@ class NoveltyFilter:
 
         logger.info(f"NoveltyFilter (LSH with Random Projections) initialized:")
         logger.info(f"  Novelty Distance Threshold (τ_new for final decision): {self.novelty_threshold:.4f}")
-        logger.info(f"  LSH Jaccard Similarity Threshold for candidacy: {self.lsh.threshold:.4f} (from lsh_candidate_similarity_threshold: {self.lsh_candidate_similarity_threshold:.4f})")
+        logger.info(f"  LSH Jaccard Similarity Threshold for candidacy: {self.lsh_candidate_similarity_threshold:.4f}")
         logger.info(f"  Embedding Dimension: {self.embedding_dim}")
         logger.info(f"  Number of Permutations/Projections: {self.num_perm}")
 
@@ -137,12 +137,22 @@ class NoveltyFilter:
         # Use known_cluster_minhashes as the source of truth for existing clusters for this check
         if not self.known_cluster_minhashes: 
             logger.debug("No known cluster centroids in known_cluster_minhashes. Frame is considered novel by default.")
-            return True, None, None 
+            return {
+                'is_novel': True, 
+                'nearest_known_cluster_id': None, 
+                'min_jaccard_distance_to_known': None,
+                'lsh_candidate_keys': []
+            }
             
         query_minhash = self._calculate_minhash(frame_embedding) # Corrected method name
         if query_minhash is None:
             logger.warning("Could not create MinHash for query embedding. Assuming novel.")
-            return True, None, None
+            return {
+                'is_novel': True, 
+                'nearest_known_cluster_id': None, 
+                'min_jaccard_distance_to_known': None,
+                'lsh_candidate_keys': []
+            }
 
         candidate_cluster_ids = self.lsh.query(query_minhash)
         logger.debug(f"LSH query for candidates returned: {candidate_cluster_ids}")
@@ -151,8 +161,12 @@ class NoveltyFilter:
             logger.debug("No candidates from LSH. Frame considered novel.")
             # To provide a min_distance, we could compare against all known_cluster_minhashes, 
             # but that would be slow and defeat the purpose of LSH for this specific return path.
-            # Returning None for distance here, as LSH didn't give a specific closest candidate.
-            return True, None, None 
+            return {
+                'is_novel': True, 
+                'nearest_known_cluster_id': None, 
+                'min_jaccard_distance_to_known': None, # Or calculate against all if strictly needed
+                'lsh_candidate_keys': list(candidate_cluster_ids) # Empty list
+            }
 
         min_observed_distance = float('inf')
         most_similar_cluster_id = None
@@ -188,7 +202,12 @@ class NoveltyFilter:
             # This implies LSH returned candidates, but none were in our known_cluster_minhashes dict (problematic)
             # or min_observed_distance remained inf (e.g. error in Jaccard computation, though unlikely with MinHash objects)
             logger.warning("LSH returned candidates, but no valid similar cluster found after Jaccard check. Assuming novel.")
-            return True, None, None
+            return {
+                'is_novel': True, 
+                'nearest_known_cluster_id': None, 
+                'min_jaccard_distance_to_known': None, # min_observed_distance is inf
+                'lsh_candidate_keys': list(candidate_cluster_ids)
+            }
 
         # Final novelty decision based on the minimum observed distance to a candidate
         is_novel = min_observed_distance > self.novelty_threshold
@@ -196,9 +215,23 @@ class NoveltyFilter:
         logger.debug(f"Novelty check result: Min Distance = {min_observed_distance:.4f} to cluster {most_similar_cluster_id}. Novelty Threshold (τ_new) = {self.novelty_threshold:.4f}. Is Novel = {is_novel}")
 
         if is_novel:
-            return True, None, min_observed_distance # Still return distance even if novel
+            return {
+                'is_novel': True, 
+                'nearest_known_cluster_id': None, # Or most_similar_cluster_id if we want to report who it was closest to before being deemed novel
+                'min_jaccard_distance_to_known': min_observed_distance,
+                'lsh_candidate_keys': list(candidate_cluster_ids)
+            }
         else:
-            return False, most_similar_cluster_id, min_observed_distance
+            return {
+                'is_novel': False, 
+                'nearest_known_cluster_id': most_similar_cluster_id, 
+                'min_jaccard_distance_to_known': min_observed_distance,
+                'lsh_candidate_keys': list(candidate_cluster_ids)
+            }
+
+    def get_lsh_index_size(self) -> int:
+        """Returns the number of keys in the LSH index."""
+        return len(self.lsh.keys)
 
 # Example Usage (for testing the module directly):
 if __name__ == '__main__':

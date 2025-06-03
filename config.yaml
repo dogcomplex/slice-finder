@@ -1,44 +1,71 @@
-merge_threshold: 0.8    # τ_merge
-min_slice_size: 10    # M_min (TEMPORARILY REDUCED FOR TESTING)
-purity_threshold: 0.95  # P_min
-idle_threshold: 10000   # T_idle (in frames)
+# ----------------------------
+# Core Slice Behavior
+# ----------------------------
+min_slice_size: 10    # M_min: Min samples for a slice to be "ready" (TEMPORARILY LOW FOR TESTING)
+purity_threshold: 0.95  # P_min: Min purity for a slice (Not actively used by MVP yet)
+merge_threshold: 0.8    # τ_merge: Similarity for merging slices (Not actively used by MVP yet)
+idle_threshold: 10000   # T_idle: Frames before a cluster is considered idle (Not actively used by MVP yet)
 
+# ----------------------------
 # Vision Encoder
+# ----------------------------
 encoder_path: "models/siglip_base.onnx"
 preprocess_json_path: "models/siglip_preprocess.json"
-embedding_dim: 768
+embedding_dim: 768 # Should match the output of your ONNX model
 
-# Novelty Filter (LSH specific)
-novelty_threshold: 0.3  # τ_new (Moved here for grouping)
-novelty_filter_num_perm: 128 # Added for LSH configuration
+# ----------------------------
+# Novelty Filter
+# ----------------------------
+# Final decision threshold: Min Jaccard DISTANCE to nearest LSH candidate.
+# If distance > novelty_threshold, frame is NOVEL.
+novelty_threshold: 0.28 # Adjusted from 0.25 as a starting point for tuning
+# Number of permutations for MinHash (affects accuracy and performance)
+novelty_filter_num_perm: 128
+# LSH Candidate Finding: Min Jaccard SIMILARITY for LSH to consider an item a candidate.
+# Lower values (e.g., 0.1-0.3) = LSH returns more candidates (less strict).
+# Higher values (e.g., 0.5-0.7) = LSH returns fewer candidates (stricter).
+novelty_filter_lsh_candidate_similarity_threshold: 0.3 # START LOW (e.g., 0.1 to 0.3) - Reverted from 0.2
 
-# Data Bus
-stream_address: "tcp://127.0.0.1:15556"
-slice_info_pub_url: "tcp://127.0.0.1:15557"
-debug_viz_pub_url: "tcp://127.0.0.1:15558" # Added for visualization stream
+# ----------------------------
+# Clustering (MiniBatchKMeans)
+# ----------------------------
+clustering_method: 'minibatch_kmeans' # Current implementation
+kmeans_n_clusters: 50                 # Number of clusters for MiniBatchKMeans
+kmeans_partial_fit_batch_size: 32     # Batch size for MiniBatchKMeans partial_fit
+# Euclidean distance threshold: if a KMeans centroid moves more than this, update NoveltyFilter.
+kmeans_centroid_update_threshold: 0.01
 
-# Embedding service (optional, for Option A-2)
+# ----------------------------
+# Data Bus (ZMQ URLs)
+# ----------------------------
+stream_address: "tcp://127.0.0.1:15556"      # Where main.py subscribes for frames
+slice_info_pub_url: "tcp://127.0.0.1:15557" # Where SLM could publish final slice manifests (Future)
+debug_viz_pub_url: "tcp://127.0.0.1:15558"  # Where main.py publishes debug data
+
+# ----------------------------
+# Optional/Future Use
+# ----------------------------
+# Embedding service (for distributed embedding generation)
 embed_endpoint: null # e.g., "http://localhost:9000/embed"
-
-# Logging
-log_mosaic_interval: 1000 # frames
-checkpoint_interval: 10   # seconds
-
-# Input/Output
+# For helper scripts like capture_win.py
 force_input_resolution: null # e.g., "800x600"
 
-# Performance
-max_active_slices: 10000
-max_ram_gib: 4
+# ----------------------------
+# Logging & Checkpointing
+# ----------------------------
+logging_level: "INFO" # Overall logging level (DEBUG, INFO, WARNING, ERROR)
+log_dir: "logs/slice_finder" # Directory for specific log files (e.g., mosaic)
+log_mosaic_interval: 1000 # Frames: How often to log mosaic images (Not implemented yet)
+checkpoint_interval: 10   # Seconds: How often to save checkpoints (Not implemented yet)
+checkpoint_path: "checkpoints/slice_finder_state.pkl" # Path for checkpoints (Not implemented yet)
 
-# Clustering settings (Option A: MiniBatchKMeans)
-clustering_method: 'minibatch_kmeans' # 'minibatch_kmeans' or 'hdbscan_incremental' (future)
-kmeans_n_clusters: 50                 # Number of clusters for MiniBatchKMeans
-kmeans_partial_fit_batch_size: 32     # Batch size for MiniBatchKMeans constructor (influences internal updates)
-kmeans_centroid_update_threshold: 0.01 # Euclidean distance; if centroid moves more, update NoveltyFilter
+# ----------------------------
+# Performance / Resource Limits (Informational for now)
+# ----------------------------
+max_active_slices: 10000 # Max number of slices the system should try to manage
+max_ram_gib: 4           # Target max RAM usage in GiB 
 
-# Slice Lifecycle Management (to be detailed further)
-# min_slice_size: 2000 (already defined above)
-# purity_threshold: 0.95 (already defined above)
-# idle_threshold_frames: 10000 (equivalent to 'idle_threshold' already defined above)
-# merge_threshold: 0.8 (already defined above) 
+# ----------------------------
+# Tuning & Statistics
+# ----------------------------
+tuning_summary_output_dir: "output/tuning_summaries" # Directory for JSON tuning summaries 

@@ -94,7 +94,7 @@ class Clustering:
         self.cluster_centroids_cache[kmeans_idx] = current_centroid.copy()
         logger.debug(f"NoveltyFilter updated for KMeans cluster {cluster_id_to_update} (idx {kmeans_idx}) due to {reason}. Centroid: {current_centroid[:3]}...")
 
-    def process_embedding(self, embedding: np.ndarray, frame_id: int) -> tuple[str, np.ndarray | None, int]:
+    def process_embedding(self, embedding: np.ndarray, frame_id: int) -> dict:
         """
         Processes a single embedding: fits to MiniBatchKMeans, updates centroids in NoveltyFilter if changed.
 
@@ -103,18 +103,27 @@ class Clustering:
             frame_id (int): The ID of the frame this embedding belongs to.
 
         Returns:
-            tuple[str, np.ndarray | None, int]: 
-                - assigned_cluster_id_str: The string ID of the KMeans cluster the embedding was assigned to.
+            dict: 
+                - assigned_cluster_id: The string ID of the KMeans cluster the embedding was assigned to.
                 - assigned_centroid: The centroid vector of the assigned KMeans cluster.
                 - assigned_kmeans_idx: The numeric index of the assigned KMeans cluster.
+                - was_centroid_updated_in_novelty_filter: Boolean indicating if the centroid was updated in the NoveltyFilter.
         """
+        # Initialize return flag for centroid update
+        was_centroid_updated_in_novelty_filter_this_call = False
+
         if embedding.ndim == 1:
             flat_embedding = embedding.reshape(1, -1)
         elif embedding.ndim == 2 and embedding.shape[0] == 1:
             flat_embedding = embedding
         else:
             logger.error(f"Invalid embedding shape: {embedding.shape}. Expected 1D or (1, D).")
-            return "KC_ERROR_SHAPE", None, -1
+            return {
+                'assigned_cluster_id': "KC_ERROR_SHAPE", 
+                'assigned_cluster_centroid': None, 
+                'assigned_cluster_idx': -1,
+                'was_centroid_updated_in_novelty_filter': False
+            }
 
         if not self.kmeans_model_fitted_once:
             self.initial_embeddings_buffer.append(embedding) # Store 1D embedding
@@ -128,7 +137,12 @@ class Clustering:
                 except ValueError as e:
                      logger.error(f"ValueError during initial KMeans .fit(): {e}. This might happen if k_means_n_clusters is too high for very similar initial samples.")
                      # We can't proceed if fit fails.
-                     return "KC_ERROR_FIT", None, -1
+                     return {
+                         'assigned_cluster_id': "KC_ERROR_FIT", 
+                         'assigned_cluster_centroid': None, 
+                         'assigned_cluster_idx': -1,
+                         'was_centroid_updated_in_novelty_filter': False
+                     }
 
                 self.kmeans_model_fitted_once = True
                 self.initial_embeddings_buffer.clear()
@@ -143,6 +157,7 @@ class Clustering:
                     self.cluster_active[i] = True # Mark all as potentially active
                     current_centroid = self.kmeans_model.cluster_centers_[i]
                     self._update_novelty_filter_and_cache(i, current_centroid, reason="initial fit")
+                    was_centroid_updated_in_novelty_filter_this_call = True # Mark as updated
                     # Initial stats for clusters are mostly zero, they will be updated by assignments below
                     # Creation_frame_id for these clusters can be this frame_id, or we can refine
                     self.cluster_stats[self.cluster_ids[i]]['creation_frame_id'] = frame_id
@@ -153,7 +168,12 @@ class Clustering:
                 # Fall through to common logic for assignment and stats update for this current embedding
             else:
                 # Buffer not yet full
-                return "KC_BUFFERING", None, -1
+                return {
+                    'assigned_cluster_id': "KC_BUFFERING", 
+                    'assigned_cluster_centroid': None, 
+                    'assigned_cluster_idx': -1,
+                    'was_centroid_updated_in_novelty_filter': False # No update happened here
+                }
         else: # kmeans_model_fitted_once is True
             self.kmeans_model.partial_fit(flat_embedding)
             assigned_kmeans_idx = self.kmeans_model.predict(flat_embedding)[0]
@@ -170,6 +190,7 @@ class Clustering:
             logger.info(f"KMeans cluster {assigned_cluster_id_str} (idx {assigned_kmeans_idx}) became active with frame {frame_id} (post-initial fit).")
             # Update novelty filter for this newly activated cluster centroid
             self._update_novelty_filter_and_cache(assigned_kmeans_idx, assigned_centroid, reason="newly active")
+            was_centroid_updated_in_novelty_filter_this_call = True # Mark as updated
 
         self.cluster_stats[assigned_cluster_id_str]['count'] += 1
         self.cluster_stats[assigned_cluster_id_str]['last_seen_frame_id'] = frame_id
@@ -195,8 +216,14 @@ class Clustering:
                 # This condition is now focused on changes after the initial fit.
                 if distance > self.centroid_update_threshold:
                     self._update_novelty_filter_and_cache(i, current_centroid_in_kmeans, reason=f"centroid shift (dist: {distance:.4f})")
+                    was_centroid_updated_in_novelty_filter_this_call = True # Mark as updated
         
-        return assigned_cluster_id_str, assigned_centroid, assigned_kmeans_idx
+        return {
+            'assigned_cluster_id': assigned_cluster_id_str, 
+            'assigned_cluster_centroid': assigned_centroid, 
+            'assigned_cluster_idx': assigned_kmeans_idx,
+            'was_centroid_updated_in_novelty_filter': was_centroid_updated_in_novelty_filter_this_call
+        }
 
     def get_cluster_info(self, cluster_id_str: str) -> dict | None:
         """Returns statistics for a given KMeans cluster ID."""
