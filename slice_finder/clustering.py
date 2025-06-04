@@ -113,9 +113,9 @@ class Clustering:
         was_centroid_updated_in_novelty_filter_this_call = False
 
         if embedding.ndim == 1:
-            flat_embedding = embedding.reshape(1, -1)
+            flat_embedding = embedding.reshape(1, -1).astype(np.float64)
         elif embedding.ndim == 2 and embedding.shape[0] == 1:
-            flat_embedding = embedding
+            flat_embedding = embedding.astype(np.float64)
         else:
             logger.error(f"Invalid embedding shape: {embedding.shape}. Expected 1D or (1, D).")
             return {
@@ -130,10 +130,10 @@ class Clustering:
             logger.debug(f"Frame {frame_id}: Buffering embedding. Buffer size: {len(self.initial_embeddings_buffer)}/{self.kmeans_n_clusters}")
 
             if len(self.initial_embeddings_buffer) >= self.kmeans_n_clusters:
-                initial_batch_np = np.array(self.initial_embeddings_buffer)
-                logger.info(f"Buffer full. Performing initial .fit() on KMeans model with {initial_batch_np.shape[0]} embeddings.")
+                initial_embeddings_np = np.array(self.initial_embeddings_buffer, dtype=np.float64)
+                logger.info(f"Buffer full. Performing initial .fit() on KMeans model with {initial_embeddings_np.shape[0]} embeddings.")
                 try:
-                    self.kmeans_model.fit(initial_batch_np)
+                    self.kmeans_model.fit(initial_embeddings_np)
                 except ValueError as e:
                      logger.error(f"ValueError during initial KMeans .fit(): {e}. This might happen if k_means_n_clusters is too high for very similar initial samples.")
                      # We can't proceed if fit fails.
@@ -175,8 +175,10 @@ class Clustering:
                     'was_centroid_updated_in_novelty_filter': False # No update happened here
                 }
         else: # kmeans_model_fitted_once is True
-            self.kmeans_model.partial_fit(flat_embedding)
-            assigned_kmeans_idx = self.kmeans_model.predict(flat_embedding)[0]
+            # Ensure the embedding is in the correct shape (1, D) and type for KMeans
+            current_embedding_for_fit = flat_embedding # Already shaped and typed
+            self.kmeans_model.partial_fit(current_embedding_for_fit)
+            assigned_kmeans_idx = self.kmeans_model.predict(current_embedding_for_fit)[0]
 
         # Common logic for after an embedding is assigned (either from initial fit's predict or partial_fit's predict)
         assigned_cluster_id_str = self.cluster_ids[assigned_kmeans_idx]

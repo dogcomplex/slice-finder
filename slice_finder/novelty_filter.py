@@ -229,6 +229,27 @@ class NoveltyFilter:
                 'lsh_candidate_keys': list(candidate_cluster_ids)
             }
 
+    def remove_cluster_centroid(self, cluster_id: str):
+        """
+        Removes a cluster's centroid from internal tracking.
+        Note: Direct removal from MinHashLSH index is not straightforward.
+        This method removes from known_cluster_minhashes and known_centroids_expanded.
+        """
+        if cluster_id in self.known_cluster_minhashes:
+            del self.known_cluster_minhashes[cluster_id]
+            logger.debug(f"Removed {cluster_id} from known_cluster_minhashes.")
+        
+        if cluster_id in self.known_centroids_expanded:
+            del self.known_centroids_expanded[cluster_id]
+            logger.debug(f"Removed {cluster_id} from known_centroids_expanded.")
+        
+        # TODO: Address removal from LSH index if critical. MinHashLSH does not support direct key removal.
+        # One might need to rebuild LSH or maintain an active key set.
+        if cluster_id in self.lsh.keys:
+             # This is delving into internal structure and might be risky or not fully effective
+             # For now, let's log that it would be removed if supported directly
+             logger.info(f"LSH key removal for {cluster_id} is not directly supported by datasketch.MinHashLSH. Key still present in LSH index structure.")
+
     def get_lsh_index_size(self) -> int:
         """Returns the number of keys in the LSH index."""
         return len(self.lsh.keys)
