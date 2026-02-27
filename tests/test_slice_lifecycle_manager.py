@@ -342,3 +342,118 @@ def test_log_emitted_manifest_summary(slm_manager, default_slm_config, caplog):
     assert f"Slice ID: {second_manifest_id}" in caplog.text # MODIFIED
     assert f"(from KC: {cluster_id2})" in caplog.text # MODIFIED
     assert "(Found 2 manifests with 'manifest_emitted'=True)" in caplog.text # MODIFIED
+
+def test_slm_checkpointing(slm_manager, default_slm_config):
+    # 1. Populate some state in the slm_manager
+    cluster_id_cp = "KC-CP-Test"
+    min_size_cp = default_slm_config['min_slice_size']
+
+    # Add frames, some to create a candidate, some to make it emit
+    for i in range(min_size_cp + 2): # Add enough to emit and a couple more
+        slm_manager.process_frame_info(
+            frame_id=1000 + i,
+            timestamp=time.time() + i,
+            embedding=np.random.rand(TEST_EMBEDDING_DIM).astype(np.float32),
+            assigned_kmeans_cluster_id=cluster_id_cp,
+            is_novel_vs_kmeans=(i == 0),
+            distance_to_nearest_kmeans_centroid=0.1
+        )
+    # Create another candidate that hasn't emitted yet
+    for i in range(min_size_cp - 1):
+        slm_manager.process_frame_info(
+            frame_id=2000 + i,
+            timestamp=time.time() + 100 + i,
+            embedding=np.random.rand(TEST_EMBEDDING_DIM).astype(np.float32),
+            assigned_kmeans_cluster_id="KC-CP-NoEmit",
+            is_novel_vs_kmeans=(i == 0),
+            distance_to_nearest_kmeans_centroid=0.2
+        )
+    
+    # Ensure one manifest was emitted and is in the queue (or retrieve it to clear)
+    emitted_manifests = slm_manager.get_ready_manifests()
+    assert len(emitted_manifests) == 1
+    original_manifest_id = emitted_manifests[0]['slice_id']
+    # Put it back for testing queue restoration (or test an empty queue if preferred)
+    slm_manager.ready_manifests_queue.append(emitted_manifests[0]) 
+
+    # 2. Get the state
+    state = slm_manager.get_state()
+
+    # 3. Create a new SLM instance with a slightly different config
+    new_config = default_slm_config.copy()
+    new_config['min_slice_size'] = min_size_cp + 10 # Different to check if load_state overrides
+    new_slm = SliceLifecycleManager(config=new_config)
+
+    # 4. Load the state
+    new_slm.load_state(state)
+
+    # 5. Assertions
+    assert new_slm.config == slm_manager.config # Config should be restored from state
+    assert new_slm.m_min == slm_manager.m_min
+    assert new_slm.p_min == slm_manager.p_min
+    assert new_slm.default_schema_version == slm_manager.default_schema_version
+    assert new_slm.max_samples_per_candidate == slm_manager.max_samples_per_candidate
+    assert new_slm.next_slice_id_num == slm_manager.next_slice_id_num
+    
+    # Check active_slice_candidates
+    assert len(new_slm.active_slice_candidates) == len(slm_manager.active_slice_candidates)
+    assert new_slm.active_slice_candidates.keys() == slm_manager.active_slice_candidates.keys()
+    for kc_id in slm_manager.active_slice_candidates:
+        original_cand = slm_manager.active_slice_candidates[kc_id]
+        loaded_cand = new_slm.active_slice_candidates[kc_id]
+        assert loaded_cand['unique_slice_id'] == original_cand['unique_slice_id']
+        assert loaded_cand['creation_frame_id'] == original_cand['creation_frame_id']
+        assert loaded_cand['current_sample_count'] == original_cand['current_sample_count']
+        assert loaded_cand['manifest_emitted'] == original_cand['manifest_emitted']
+        assert list(loaded_cand['frame_samples']) == list(original_cand['frame_samples'])
+        if 'manifest_emission_frame_id' in original_cand:
+             assert loaded_cand['manifest_emission_frame_id'] == original_cand['manifest_emission_frame_id']
+
+    # Check ready_manifests_queue
+    assert len(new_slm.ready_manifests_queue) == len(slm_manager.ready_manifests_queue)
+    if slm_manager.ready_manifests_queue:
+        original_queued_manifest = slm_manager.ready_manifests_queue[0]
+        loaded_queued_manifest = new_slm.ready_manifests_queue[0]
+        assert loaded_queued_manifest['slice_id'] == original_queued_manifest['slice_id']
+        assert loaded_queued_manifest['slice_metadata']['kmeans_cluster_id'] == original_queued_manifest['slice_metadata']['kmeans_cluster_id']
+
+    # Check behavior: Process one more frame for the candidate that emitted
+    # It should not re-emit if manifest_emitted flag is correctly restored.
+    new_slm.process_frame_info(
+        frame_id=1000 + min_size_cp + 5,
+        timestamp=time.time(),
+        embedding=np.random.rand(TEST_EMBEDDING_DIM).astype(np.float32),
+        assigned_kmeans_cluster_id=cluster_id_cp,
+        is_novel_vs_kmeans=False,
+        distance_to_nearest_kmeans_centroid=0.1
+    )
+    # No new manifest should be in the queue from this action
+    additional_manifests = new_slm.get_ready_manifests() # This clears the queue
+    # We expect 1 manifest (the one we put back) + 0 new ones
+    # The first get_ready_manifests() call above already cleared the queue before we put one back for testing.
+    # So, if the previous one was restored, this should retrieve it.
+    # Re-think: the get_ready_manifests() in the setup phase took out the first manifest. So the queue was empty.
+    # Then we put ONE back. So now additional_manifests should just be that ONE.
+    # The test logic is: process new frame on an ALREADY EMITTED candidate. No NEW manifest should be generated.
+    # So, if the queue was 1 before this process_frame_info, it should still be 1 after (and contain the same item).
+    
+    # Re-check queue state: Original queue had one manifest we put back.
+    # After processing a frame for an already emitted slice, no new manifest should be added.
+    # So, popping from the new_slm queue should give us that same original manifest.
+    assert len(additional_manifests) == 1 # Should only be the one we put back
+    assert additional_manifests[0]['slice_id'] == original_manifest_id
+
+    # Check behavior: Process more frames for the non-emitted candidate to make it emit
+    kc_no_emit = "KC-CP-NoEmit"
+    # It had min_size_cp - 1 samples. Needs 1 more to reach min_size_cp.
+    new_slm.process_frame_info(
+        frame_id=2000 + min_size_cp -1, # This is the min_size_cp'th frame for this candidate
+        timestamp=time.time(),
+        embedding=np.random.rand(TEST_EMBEDDING_DIM).astype(np.float32),
+        assigned_kmeans_cluster_id=kc_no_emit,
+        is_novel_vs_kmeans=False,
+        distance_to_nearest_kmeans_centroid=0.2
+    )
+    newly_emitted_manifests = new_slm.get_ready_manifests()
+    assert len(newly_emitted_manifests) == 1
+    assert newly_emitted_manifests[0]['slice_metadata']['kmeans_cluster_id'] == kc_no_emit

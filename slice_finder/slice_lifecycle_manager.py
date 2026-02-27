@@ -174,6 +174,41 @@ class SliceLifecycleManager:
                 logger.info("  No slice manifests were emitted (or candidates did not reach emission criteria). Emit count based on internal flag: {emitted_count}")
         logger.info(f"--- End of Summary (Found {emitted_count} manifests with 'manifest_emitted'=True) ---")
 
+    def get_state(self) -> dict:
+        """Returns the current state of the SliceLifecycleManager for checkpointing."""
+        # Deques are picklable. SliceManifest (if it becomes a dataclass) should also be.
+        # For active_slice_candidates, ensure all contained structures (like deques) are picklable.
+        state = {
+            'config': self.config, # Save the config used at init for consistency
+            'active_slice_candidates': self.active_slice_candidates,
+            'next_slice_id_num': self.next_slice_id_num,
+            'ready_manifests_queue': self.ready_manifests_queue, # Deque of manifests
+            'm_min': self.m_min,
+            'p_min': self.p_min,
+            'default_schema_version': self.default_schema_version,
+            'max_samples_per_candidate': self.max_samples_per_candidate
+        }
+        logger.info(f"SliceLifecycleManager get_state called. Active candidates: {len(self.active_slice_candidates)}, Ready manifests: {len(self.ready_manifests_queue)}")
+        return state
+
+    def load_state(self, state: dict):
+        """Loads the state into the SliceLifecycleManager from a checkpoint."""
+        self.config = state.get('config', self.config) # Load config, or keep current if not in state
+        self.active_slice_candidates = state['active_slice_candidates']
+        self.next_slice_id_num = state['next_slice_id_num']
+        self.ready_manifests_queue = state['ready_manifests_queue']
+        
+        # Restore key parameters from state, overriding any from a potentially different initial config
+        self.m_min = state.get('m_min', self.m_min)
+        self.p_min = state.get('p_min', self.p_min)
+        self.default_schema_version = state.get('default_schema_version', self.default_schema_version)
+        self.max_samples_per_candidate = state.get('max_samples_per_candidate', self.max_samples_per_candidate)
+
+        logger.info(f"SliceLifecycleManager load_state called. Restored {len(self.active_slice_candidates)} active_slice_candidates.")
+        logger.info(f"  Next Slice ID num: {self.next_slice_id_num}. Manifests in queue: {len(self.ready_manifests_queue)}.")
+        logger.info(f"  Restored M_min: {self.m_min}, P_min: {self.p_min}, Max Samples: {self.max_samples_per_candidate}")
+
+
 # --- Example Usage (for standalone testing, can be expanded) ---
 if __name__ == '__main__':
     logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(name)s - %(module)s - %(message)s')

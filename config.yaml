@@ -56,8 +56,8 @@ force_input_resolution: null # e.g., "800x600"
 logging_level: "INFO" # Overall logging level (DEBUG, INFO, WARNING, ERROR)
 log_dir: "logs/slice_finder" # Directory for specific log files (e.g., mosaic)
 log_mosaic_interval: 1000 # Frames: How often to log mosaic images (Not implemented yet)
-checkpoint_interval: 10   # Seconds: How often to save checkpoints (Not implemented yet)
-checkpoint_path: "checkpoints/slice_finder_state.pkl" # Path for checkpoints (Not implemented yet)
+checkpoint_interval: 10   # Seconds: How often to save checkpoints
+checkpoint_path: "checkpoints/slice_finder_state.pkl" # Path for checkpoints
 
 # ----------------------------
 # Performance / Resource Limits (Informational for now)

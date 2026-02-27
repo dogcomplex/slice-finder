@@ -254,6 +254,121 @@ class NoveltyFilter:
         """Returns the number of keys in the LSH index."""
         return len(self.lsh.keys)
 
+    def get_state(self) -> dict:
+        """Returns the current state of the NoveltyFilter for checkpointing."""
+        # MinHashLSH objects are generally picklable.
+        # MinHash objects are also picklable.
+        state = {
+            'novelty_threshold': self.novelty_threshold,
+            'embedding_dim': self.embedding_dim,
+            'num_perm': self.num_perm,
+            'lsh_candidate_similarity_threshold': self.lsh_candidate_similarity_threshold,
+            'random_projections': self.random_projections,
+            'known_cluster_minhashes': self.known_cluster_minhashes,
+            'known_centroids_expanded': self.known_centroids_expanded,
+            # For LSH, we need to save the keys and their corresponding MinHashes
+            # The LSH object itself can be pickled, but if we want to be more explicit
+            # or handle cases where direct pickling might be problematic, we can reconstruct it.
+            # For datasketch.MinHashLSH, direct pickling is usually fine.
+            'lsh_index_state': self.lsh # Direct pickling
+        }
+        logger.info(f"NoveltyFilter get_state called. Known clusters: {len(self.known_cluster_minhashes)}")
+        return state
+
+    def load_state(self, state: dict):
+        """Loads the state into the NoveltyFilter from a checkpoint."""
+        self.novelty_threshold = state['novelty_threshold']
+        self.embedding_dim = state['embedding_dim']
+        self.num_perm = state['num_perm'] # Source of truth for num_perm for this instance
+        self.lsh_candidate_similarity_threshold = state['lsh_candidate_similarity_threshold'] # Source of truth for threshold
+        self.random_projections = state['random_projections']
+        self.known_cluster_minhashes = state.get('known_cluster_minhashes', {}) # Handle missing key
+        self.known_centroids_expanded = state.get('known_centroids_expanded', {}) # Handle missing key
+        
+        self.lsh = None # Initialize to None
+        loaded_lsh_object = state.get('lsh_index_state')
+        rebuild_lsh = True # Default to rebuilding
+
+        if isinstance(loaded_lsh_object, MinHashLSH):
+            logger.debug(f"Found MinHashLSH object in state with {len(loaded_lsh_object.keys)} keys.")
+            # Check if the loaded LSH's threshold matches the current filter settings
+            if hasattr(loaded_lsh_object, 'threshold'):
+                if loaded_lsh_object.threshold == self.lsh_candidate_similarity_threshold:
+                    # Threshold matches. We will use this LSH object.
+                    # num_perm consistency will be implicitly checked by datasketch if/when
+                    # MinHashes from self.known_cluster_minhashes are inserted or queried against it.
+                    # For now, we assume if get_state was consistent, this is fine.
+                    self.lsh = loaded_lsh_object
+                    rebuild_lsh = False
+                    logger.info(f"Using LSH object loaded from state. Threshold ({self.lsh.threshold:.4f}) matches configuration. Keys: {len(self.lsh.keys)}.")
+                else:
+                    logger.warning(f"Loaded LSH object's threshold ({loaded_lsh_object.threshold:.4f}) "
+                                   f"differs from state's configured threshold ({self.lsh_candidate_similarity_threshold:.4f}). Rebuilding LSH.")
+                    # rebuild_lsh remains True
+            else:
+                logger.warning("Loaded LSH object is missing 'threshold' attribute. Rebuilding LSH.")
+                # rebuild_lsh remains True
+        elif loaded_lsh_object is not None: # It exists but is not a MinHashLSH object
+            logger.warning(f"LSH object in state is not of type MinHashLSH (type: {type(loaded_lsh_object)}). Rebuilding LSH.")
+            # rebuild_lsh remains True
+        else: # No LSH object in state
+            logger.info("No LSH object found in state ('lsh_index_state' is missing or None). Rebuilding LSH.")
+            # rebuild_lsh remains True
+
+        if rebuild_lsh:
+            logger.info(f"Re-initializing LSH index using num_perm={self.num_perm} and threshold={self.lsh_candidate_similarity_threshold:.4f}.")
+            self.lsh = MinHashLSH(threshold=self.lsh_candidate_similarity_threshold, num_perm=self.num_perm)
+            if not hasattr(self.lsh, 'threshold'):
+                logger.error(f"CRITICAL DEBUG: Newly created LSH object in NoveltyFilter.load_state is missing 'threshold'. Type: {type(self.lsh)}")
+            else:
+                logger.info(f"CRITICAL DEBUG: Newly created LSH object in NoveltyFilter.load_state has threshold: {self.lsh.threshold}, type: {type(self.lsh)}")
+            
+            if not self.known_cluster_minhashes:
+                logger.info("  No known cluster minhashes to insert into re-initialized LSH.")
+            else:
+                logger.info(f"  Re-inserting {len(self.known_cluster_minhashes)} known cluster minhashes into LSH...")
+                inserted_count = 0
+                for cluster_id, minhash_obj in self.known_cluster_minhashes.items():
+                    if not isinstance(minhash_obj, MinHash): 
+                        logger.error(f"  Item for '{cluster_id}' in known_cluster_minhashes is not a MinHash object (type: {type(minhash_obj)}). Skipping insertion.")
+                        continue
+                    
+                    # Ensure MinHash's num_perm is compatible with LSH's num_perm
+                    # MinHash objects store num_perm in an attribute, often .p or .num_perm
+                    minhash_num_perm = getattr(minhash_obj, 'num_perm', None)
+                    if minhash_num_perm is None: # Fallback for older datasketch or different attribute name
+                         minhash_num_perm = getattr(minhash_obj, 'p', None)
+
+                    if minhash_num_perm is None:
+                        logger.error(f"  MinHash for '{cluster_id}' does not have a .num_perm or .p attribute. Cannot verify compatibility. Skipping insertion.")
+                        continue
+
+                    if minhash_num_perm != self.num_perm:
+                        logger.error(f"  MinHash for '{cluster_id}' has num_perm={minhash_num_perm}, "
+                                     f"but LSH is configured for num_perm={self.num_perm}. Skipping insertion. "
+                                     "This may indicate a state consistency problem from when the state was saved.")
+                        continue
+                    
+                    if cluster_id not in self.lsh: # MinHashLSH supports `__contains__`
+                        try:
+                            self.lsh.insert(cluster_id, minhash_obj)
+                            inserted_count +=1
+                        except Exception as e:
+                             logger.error(f"  Error inserting MinHash for '{cluster_id}' into LSH: {e}. Skipping.")
+                    else:
+                        # This should ideally not happen if LSH is freshly initialized,
+                        # but could if there are duplicate cluster_ids in known_cluster_minhashes.
+                        logger.warning(f"  Cluster ID '{cluster_id}' already in LSH during re-initialization. MinHash not re-inserted.")
+                logger.info(f"  Successfully inserted {inserted_count} out of {len(self.known_cluster_minhashes)} into re-initialized LSH. LSH now has {len(self.lsh.keys)} keys.")
+        
+        # Final check to ensure self.lsh is not None
+        if self.lsh is None:
+            logger.error("LSH object (self.lsh) is None after load_state. This should not happen. Defaulting to an empty LSH.")
+            self.lsh = MinHashLSH(threshold=self.lsh_candidate_similarity_threshold, num_perm=self.num_perm)
+
+        logger.info(f"NoveltyFilter load_state completed. LSH has {len(self.lsh.keys)} keys. Known MinHashes: {len(self.known_cluster_minhashes)}.")
+
+
 # Example Usage (for testing the module directly):
 if __name__ == '__main__':
     logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(name)s - %(message)s')

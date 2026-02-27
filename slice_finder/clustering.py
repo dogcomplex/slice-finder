@@ -243,6 +243,71 @@ class Clustering:
                 active_centroids[self.cluster_ids[i]] = self.kmeans_model.cluster_centers_[i]
         return active_centroids
 
+    def get_state(self) -> dict:
+        """Returns the current state of the Clustering module for checkpointing."""
+        # MiniBatchKMeans model is picklable.
+        # Deques are picklable.
+        state = {
+            'embedding_dim': self.embedding_dim,
+            'kmeans_n_clusters': self.kmeans_n_clusters,
+            'kmeans_constructor_batch_size': self.kmeans_constructor_batch_size,
+            'centroid_update_threshold': self.centroid_update_threshold,
+            'kmeans_model_state': self.kmeans_model, # Direct pickling of the model
+            'cluster_centroids_cache': self.cluster_centroids_cache,
+            'cluster_active': self.cluster_active,
+            'cluster_ids': self.cluster_ids, # Though typically derived, saving makes restore exact
+            'cluster_stats': self.cluster_stats, # Dict of deques, should be fine
+            'initial_embeddings_buffer': list(self.initial_embeddings_buffer), # Convert deque if it was one, or keep as list
+            'kmeans_model_fitted_once': self.kmeans_model_fitted_once,
+            # 'next_kmeans_cluster_id_num' isn't explicitly used, cluster_ids are f"KC-{i}"
+            # random_state used for MiniBatchKMeans init is part of its state if pickled.
+        }
+        logger.info(f"Clustering get_state called. Model fitted: {self.kmeans_model_fitted_once}. Clusters active: {sum(self.cluster_active)}/{self.kmeans_n_clusters}")
+        return state
+
+    def load_state(self, state: dict, novelty_filter_instance):
+        """
+        Loads the state into the Clustering module from a checkpoint.
+        Requires the novelty_filter_instance to be passed in as it's not part of the state.
+        """
+        self.embedding_dim = state['embedding_dim']
+        self.kmeans_n_clusters = state['kmeans_n_clusters']
+        self.kmeans_constructor_batch_size = state['kmeans_constructor_batch_size']
+        self.centroid_update_threshold = state['centroid_update_threshold']
+        
+        self.kmeans_model = state['kmeans_model_state']
+        self.cluster_centroids_cache = state['cluster_centroids_cache']
+        self.cluster_active = state['cluster_active']
+        self.cluster_ids = state['cluster_ids']
+        self.cluster_stats = state['cluster_stats']
+        self.initial_embeddings_buffer = list(state['initial_embeddings_buffer']) # Ensure it's a list
+        self.kmeans_model_fitted_once = state['kmeans_model_fitted_once']
+
+        # Re-assign novelty_filter if provided (it's a dependency, not part of serialized state)
+        if novelty_filter_instance:
+            self.novelty_filter = novelty_filter_instance
+        else:
+            logger.error("NoveltyFilter instance was not provided during Clustering.load_state(). Operations requiring it will fail.")
+            # Or raise an error: raise ValueError("NoveltyFilter instance is required to load Clustering state.")
+
+        # Sanity check: Ensure loaded model's n_clusters matches
+        if hasattr(self.kmeans_model, 'n_clusters') and self.kmeans_model.n_clusters != self.kmeans_n_clusters:
+            logger.warning(f"Loaded KMeans model n_clusters ({self.kmeans_model.n_clusters}) "
+                           f"differs from config ({self.kmeans_n_clusters}). This might indicate issues.")
+        
+        # If the model was fitted, centroids should exist.
+        # If the LSH in novelty_filter needs to be rebuilt with these centroids,
+        # it's assumed the main checkpointing logic will handle that by calling
+        # novelty_filter.add_cluster_centroid for each active cluster after all loads.
+        # However, if cluster_centroids_cache is accurate, we can use it.
+        # For simplicity, we assume that if kmeans_model_fitted_once is true,
+        # the novelty_filter should already know about these centroids from previous operations OR
+        # the main checkpoint loading sequence will re-populate it.
+
+        logger.info(f"Clustering load_state called. Model fitted: {self.kmeans_model_fitted_once}. Restored {sum(self.cluster_active)} active clusters.")
+        logger.info(f"  Initial buffer size: {len(self.initial_embeddings_buffer)}")
+
+
 # Example Usage (for testing the module directly):
 if __name__ == '__main__':
     logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(name)s - %(message)s')

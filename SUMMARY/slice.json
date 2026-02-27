@@ -64,7 +64,8 @@
             "output",
             "output_test_slices",
             "models",
-            "SUMMARY"
+            "SUMMARY",
+            "checkpoints"
         ],
         "excluded_contents_folder": [".git", "__tests__", "venv", "concats"]
     },

@@ -1,8 +1,17 @@
 # Slice-Finder
 
-Slice-Finder is an online, streaming component that watches a fire-hose of visual data (screenshots, video frames, or cropped regions) plus optional event metadata and discovers coherent "slices." A slice is a subset of frames that share near-identical visual structure or behaviour.
+Slice-Finder is an online, streaming component that watches a fire-hose of visual data (screenshots, video frames, or cropped regions) and discovers coherent "slices." A slice is a subset of frames that share near-identical visual structure or behaviour. For each slice, Slice-Finder emits a machine-readable manifest that downstream modules can use.
 
-For each slice, Slice-Finder emits a machine-readable manifest that downstream modules can use to spawn and train specialised models or rule–based surrogates.
+## Key Features
+
+*   **Real-time Visual Processing**: Ingests a stream of images.
+*   **Image Embeddings**: Generates numerical representations (embeddings) of frames using ONNX (SigLIP by default).
+*   **Novelty Detection**: Identifies visually new or significantly changed frames using MinHashLSH.
+*   **Clustering**: Groups similar novel frames into clusters using MiniBatchKMeans.
+*   **Slice Manifest Generation**: Emits JSON manifests for stable visual clusters (slices).
+*   **Checkpointing**: Periodically saves application state to resume after interruptions.
+*   **Configurable Pipeline**: Behavior is controlled via `config.yaml`.
+*   **Helper Utilities**: Includes scripts for frame capture (PyBoy, Windows screen capture) and a debug visualizer.
 
 ## Project Structure
 
@@ -12,122 +21,138 @@ slice-finder/
 ├── README.md
 ├── config.yaml
 ├── requirements.txt
+├── setup_windows.bat  # (To be added)
 ├── helpers/
 │   ├── __init__.py
 │   ├── capture_pyboy.py
 │   ├── capture_win.py
+│   ├── download_model.py
 │   └── encoder_service/
-│       ├── __init__.py
-│       └── app.py
-├── models/ (contains ONNX model files, e.g., siglip_base.onnx)
+│       └── ...
+├── models/ 
+│   └── siglip_base.onnx (downloaded by helper script)
+│   └── siglip_preprocess.json (downloaded by helper script)
 ├── output/
-│   └── slices/ (default output for slice manifests)
+│   ├── slices/ (default output for slice manifests)
+│   ├── tuning_summaries/ (output for performance/tuning logs)
 │   └── test_slices/ (output for slice manifests during tests)
 ├── slice_finder/
-│   ├── __init__.py
-│   ├── clustering.py
-│   ├── data_structures.py
-│   ├── main.py
-│   ├── novelty_filter.py
-│   ├── slice_lifecycle_manager.py
-│   ├── utils.py
-│   └── vision_encoder.py
+│   └── ... (core application modules)
 └── tests/
-    ├── __init__.py
-    ├── test_capture_pyboy.py
-    ├── test_capture_win.py
-    ├── test_clustering.py
-    ├── test_data_structures.py
-    ├── test_encoder_service.py
-    ├── test_novelty_filter.py
-    ├── test_slice_lifecycle_manager.py
-    ├── test_utils.py
-    └── test_vision_encoder.py
+    └── ... (pytest tests)
 ```
 
 ## Installation
 
-1.  **Clone the repository (if applicable)**
+These instructions are for a local setup on Windows (without WSL).
 
-2.  **Create a Python virtual environment:**
+### Prerequisites
+*   **Python**: Python 3.9 or newer recommended. [Download Python](https://www.python.org/downloads/). Ensure Python and Pip are added to your PATH.
+*   **Git**: For cloning the repository. [Download Git](https://git-scm.com/downloads/).
+*   **CUDA (for GPU support)**: If you intend to use GPU acceleration for the ONNX model (recommended for performance), ensure you have a compatible NVIDIA GPU, CUDA Toolkit, and cuDNN installed. The default `onnxruntime-gpu` in `requirements.txt` is built for CUDA 12.x.
+
+### Setup Steps
+
+1.  **Clone the Repository:**
+    Open Command Prompt (CMD) or PowerShell and navigate to where you want to store the project.
+    ```bash
+    git clone <repository_url>
+    cd slice-finder
+    ```
+    (Replace `<repository_url>` with the actual URL of this repository.)
+
+2.  **Create and Activate a Python Virtual Environment:**
+    This keeps project dependencies isolated.
     ```bash
     python -m venv .venv
-    source .venv/bin/activate  # On Windows: .venv\Scripts\activate
     ```
+    To activate the virtual environment in your current CMD session:
+    ```bash
+    .venv\Scripts\activate.bat
+    ```
+    Your command prompt should now be prefixed with `(.venv)`. You'll need to activate it each time you open a new terminal for this project.
 
-3.  **Install dependencies:**
-    The project uses `onnxruntime-gpu` compiled for CUDA 12.x. You need to add an extra index URL for pip.
+3.  **Install Dependencies:**
+    Ensure your virtual environment is active.
     ```bash
     pip install --upgrade pip
     pip install -r requirements.txt --extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/python/simple/
     ```
+    This installs all necessary Python packages, including `onnxruntime-gpu` with CUDA 12.x support. If you don't have a compatible GPU or CUDA setup, you might consider changing `onnxruntime-gpu` to `onnxruntime` in `requirements.txt` for CPU-only operation (this will be significantly slower).
 
-4.  **Download ONNX Model:**
-    Place your ONNX vision model (e.g., `siglip_base.onnx` as specified in `config.yaml`) into the `models/` directory.
-    If you don't have a specific model, you might need to find a pre-trained SigLIP model or use a placeholder for initial tests.
-
-## Usage
-
-Slice-Finder processes frames from a ZMQ stream and can use either an in-process vision encoder or an external one via HTTP.
-
-### 1. Frame Capture Helper Scripts
-
-These scripts capture frames and publish them over a ZMQ PUB socket.
-
-*   **Windows Screen Capture (`capture_win.py`):**
-    Captures a specific window by title.
+4.  **Download the Default ONNX Model:**
+    The project uses a SigLIP model by default. A helper script is provided to download it.
     ```bash
-    python helpers/capture_win.py --title "Your Window Title" --outpipe tcp://127.0.0.1:5555 --fps 30
+    python helpers/download_model.py
     ```
-    Optional arguments:
-    *   `--list_windows`: Lists available window titles.
-    *   `--force_res WIDTHxHEIGHT`: Resizes frames to a specific resolution (e.g., `800x600`).
-    *   `--monitor_num N`: Capture a specific monitor instead of a window.
+    This will download `siglip_base.onnx` and `siglip_preprocess.json` into the `models/` directory.
 
-*   **PyBoy Emulator Capture (`capture_pyboy.py`):**
-    Captures frames from a PyBoy emulator instance.
+Alternatively, you can use the `setup_windows.bat` script (see next section) to automate steps 2-4.
+
+## Automated Setup (Windows Batch Script)
+
+A `setup_windows.bat` script is provided to automate the creation of the virtual environment, installation of dependencies, and model download.
+
+1.  Ensure you have cloned the repository and are in the `slice-finder` root directory.
+2.  Run the script:
     ```bash
-    python helpers/capture_pyboy.py --rom_path "path/to/your/rom.gb" --outpipe tcp://127.0.0.1:5556 --fps 60
+    setup_windows.bat
     ```
-    Optional arguments:
-    *   `--resize_to WIDTHxHEIGHT`: Resizes frames (e.g., `160x144`).
-    *   `--pyboy_kwargs '{"key": "value"}'`: JSON string for PyBoy initialization options.
-    *   `--frame_skip N`: Process every N+1 frame.
-
-### 2. Vision Encoder Service (Optional)
-
-If you prefer to run the vision encoder as a separate service (e.g., on a different GPU):
-
-1.  **Start the encoder service:**
+3.  After the script completes, you will still need to manually activate the virtual environment in your terminal session to run the application:
     ```bash
-    # Ensure your ONNX model (e.g., siglip_base.onnx) is in the ./models directory
-    # or provide the full path via ONNX_MODEL_PATH environment variable.
-    # Default model path is read from helpers/encoder_service/app.py (can be configured)
-    python helpers/encoder_service/app.py 
-    # or using uvicorn directly for more options:
-    # uvicorn helpers.encoder_service.app:app --host 0.0.0.0 --port 9000
-    ```
-    The service will be available at `http://localhost:9000` by default.
-    You can configure the model path via the `ONNX_MODEL_PATH` environment variable or by modifying `encoder_service/app.py` settings.
-
-### 3. Running Slice-Finder (`main.py`)
-
-*   **With In-Process ONNX Encoder:**
-    ```bash
-    python slice_finder/main.py --stream tcp://127.0.0.1:5555 --encoder models/siglip_base.onnx
-    ```
-    (Replace `tcp://127.0.0.1:5555` with the ZMQ stream from your chosen capture script, and `models/siglip_base.onnx` with your model path.)
-
-*   **With External Encoder Service:**
-    ```bash
-    python slice_finder/main.py --stream tcp://127.0.0.1:5555 --embed_endpoint http://localhost:9000/embed
+    .\.venv\Scripts\activate
     ```
 
-*   **Using a Custom Configuration:**
-    ```bash
-    python slice_finder/main.py --config path/to/your_custom_config.yaml --stream tcp://127.0.0.1:5555 --encoder models/siglip_base.onnx
-    ```
-    Slice manifests will be saved to `output/slices/` by default (configurable).
+## Quick Start: Running Slice-Finder (Example with PyBoy)
+
+This example demonstrates a typical workflow using the PyBoy helper to capture frames from a Game Boy ROM (e.g., Pokemon Red).
+
+**Prerequisites for this example:**
+*   Ensure you have completed the Installation steps.
+*   You will need a Game Boy ROM file (e.g., `PokemonRed.gb`). Place it in the project's root directory or provide the correct path. **Note: ROM files are not provided with this project and must be acquired legally.**
+
+**Open three separate Command Prompt (CMD) terminals, each activated with the virtual environment (`.\.venv\Scripts\activate.bat`).**
+
+**Terminal 1: Start the Frame Capture (PyBoy)**
+```bash
+python helpers/capture_pyboy.py --rom_path PokemonRed.gb
+```
+*   This script will start the PyBoy emulator (headless by default) and begin publishing captured frames to a ZMQ address (default: `tcp://127.0.0.1:15556`, configurable in `config.yaml`).
+*   You should see log messages indicating it's running.
+
+**Terminal 2: Start Slice-Finder Main Application**
+```bash
+python slice_finder/main.py
+```
+*   This starts the core Slice-Finder application. It will:
+    *   Load configuration from `config.yaml` by default.
+    *   Connect to the ZMQ stream from the capture script.
+    *   Process frames: generate embeddings, perform novelty detection and clustering.
+    *   Save slice manifests to `output/slices/` (by default).
+    *   Publish debug information to another ZMQ address (default: `tcp://127.0.0.1:15558`).
+*   You will see extensive logging about frame processing, novelty checks, clustering, and potentially slice manifest emissions.
+
+**Terminal 3: Start the Debug Visualizer**
+```bash
+python helpers/visualize_feed.py
+```
+*   This script subscribes to the debug ZMQ stream from `slice_finder/main.py` (default URL is `tcp://127.0.0.1:15558`, matching `config.yaml`).
+*   It will display a window showing the captured frames overlaid with debug information:
+    *   Novelty status (Novel/Not Novel)
+    *   Closest LSH match (if any) and its distance
+    *   Assigned KMeans cluster ID
+    *   Current slice candidate ID and its sample count
+    *   Indication if a manifest was emitted for the current frame.
+
+This setup allows you to observe Slice-Finder processing a live visual stream.
+
+## Advanced Usage & Configuration
+
+*   **Configuration (`config.yaml`):** Most aspects of Slice-Finder's behavior are controlled by `config.yaml`. This includes model paths, ZMQ addresses, novelty thresholds, clustering parameters, checkpointing settings, and logging levels. Refer to the comments within the file and the "Understanding Slice-Finder's Internals & Tuning" section for details.
+*   **Alternative Frame Sources:**
+    *   `helpers/capture_win.py`: Captures a specific window on your Windows desktop.
+    *   You can create your own ZMQ publisher to feed frames from any source.
+*   **External Vision Encoder Service:** For offloading embedding generation (e.g., to a different machine or GPU), you can run `helpers/encoder_service/app.py` and configure `slice_finder/main.py` to use it via the `embed_endpoint` setting in `config.yaml`.
 
 ## Running Tests
 
@@ -174,11 +199,86 @@ docker build -t slice-finder .
 Key parameters can be configured in `config.yaml` or overridden via command-line arguments when running `slice_finder/main.py`.
 
 Refer to `config.yaml` for default values related to:
-*   Novelty thresholds (`tau_new_lsh`, `tau_new_faiss`)
-*   Clustering parameters (`merge_threshold`, `purity_threshold`, `min_cluster_size_initial`, `min_cluster_size_mature`)
-*   Model paths (`onnx_model_path_default`)
-*   Stream addresses
-*   Logging intervals
+*   Novelty thresholds (e.g., `novelty_threshold`, `novelty_filter_lsh_candidate_similarity_threshold`)
+*   Clustering parameters (e.g., `kmeans_n_clusters`, `kmeans_centroid_update_threshold`)
+*   Slice Lifecycle parameters (e.g., `min_slice_size`)
+*   Model paths (`encoder_path`)
+*   Stream addresses (`stream_address`, `debug_viz_pub_url`)
+*   Logging and Checkpointing (`logging_level`, `checkpoint_interval`, `checkpoint_path`)
+
+## Checkpointing and Recovery
+
+Slice-Finder supports checkpointing to save its state periodically and recover from interruptions. This allows the application to resume processing without starting from scratch.
+
+### How Checkpointing Works
+
+*   **Configuration (`config.yaml`)**:
+    *   `checkpoint_interval`: (Integer, seconds) Specifies how often the application state should be saved. For example, if set to `60`, a checkpoint will be saved approximately every 60 seconds of processing time. If set to `0` or less, checkpointing is disabled.
+    *   `checkpoint_path`: (String) Defines the file path where the checkpoint will be saved (e.g., `"checkpoints/slice_finder_state.pkl"`). The directory will be created if it doesn't exist.
+
+*   **Loading Checkpoints (`slice_finder/main.py`)**:
+    *   When `main_loop` in `slice_finder/main.py` starts, it automatically calls the `load_checkpoint` function.
+    *   This function checks if a checkpoint file exists at the `checkpoint_path`.
+    *   If a valid checkpoint is found (matching the current `CHECKPOINT_VERSION` in `main.py`), it re-initializes the core modules (`VisionEncoder`, `NoveltyFilter`, `Clustering`, `SliceLifecycleManager`) and then loads their saved states. It also restores the overall `processed_frame_count`.
+    *   Log messages will indicate if a checkpoint is being loaded and from what frame count it's resuming (e.g., `INFO - __main__ - main - Checkpoint successfully loaded from ... Resuming from frame X.`).
+    *   If no checkpoint is found, or if it's invalid (e.g., version mismatch, unpickling error), the application starts fresh.
+
+*   **Saving Checkpoints (`slice_finder/main.py`)**:
+    *   During the `main_loop`, after processing each frame, the system checks if `checkpoint_interval` seconds have passed since the last checkpoint was saved.
+    *   If the interval has elapsed and valid module instances exist, the `save_checkpoint` function is called.
+    *   This function gathers the current state from `NoveltyFilter`, `Clustering`, `SliceLifecycleManager`, and the current `processed_frame_count`.
+    *   This collected state is then [pickled](https://docs.python.org/3/library/pickle.html) and saved to the `checkpoint_path`.
+    *   Log messages will indicate when a checkpoint is being saved (e.g., `INFO - __main__ - main - Checkpoint successfully saved to ...`).
+
+*   **State Saved**:
+    The checkpoint includes the state of:
+    *   `NoveltyFilter`: Parameters, random projections, known cluster MinHashes, expanded centroids, and the LSH index state.
+    *   `Clustering`: Parameters, KMeans model state (centroids, etc.), and the internal buffer of embeddings.
+    *   `SliceLifecycleManager`: Active slice candidates, emitted manifest log, and internal counters.
+    *   `Application State`: The overall `processed_frame_count` and a `checkpoint_version` number.
+
+### Manual Testing of Checkpointing
+
+1.  **Configure Checkpointing**:
+    *   Open `config.yaml`.
+    *   Set `checkpoint_interval` to a short duration for testing (e.g., `10` or `20` seconds).
+    *   Ensure `checkpoint_path` (e.g., `"checkpoints/slice_finder_state.pkl"`) points to a writable location. Create the parent directory (e.g., `checkpoints/`) if it doesn't exist.
+
+2.  **Initial Run**:
+    *   Start your frame source (e.g., `python helpers/capture_pyboy.py ...`).
+    *   Run `python slice_finder/main.py`.
+    *   Let it run for a period longer than your `checkpoint_interval`.
+    *   Observe log output for messages indicating a checkpoint has been saved.
+
+3.  **Stop and Observe File**:
+    *   Stop `slice_finder/main.py` (Ctrl+C).
+    *   Verify that the checkpoint file (e.g., `checkpoints/slice_finder_state.pkl`) has been created.
+
+4.  **Restart and Verify Loading**:
+    *   If you stopped the frame source, restart it.
+    *   Run `python slice_finder/main.py` again *without deleting the checkpoint file*.
+    *   Observe the initial log messages. You should see logs indicating that the checkpoint is being loaded and that the application is resuming from a specific frame count.
+
+5.  **Verify Continued Operation**:
+    *   The application should continue processing frames from where it left off.
+    *   New checkpoints should continue to be saved at the configured interval.
+
+### Automated Testing of Checkpointing (Pytest)
+
+The checkpointing `get_state()` and `load_state()` logic for individual modules is covered by automated tests:
+
+*   `tests/test_novelty_filter.py::test_novelty_filter_checkpointing`
+*   `tests/test_clustering.py::test_clustering_checkpointing`
+*   `tests/test_slice_lifecycle_manager.py::test_slm_checkpointing`
+
+These tests typically:
+1.  Initialize a module instance and populate it with data.
+2.  Retrieve its state using `get_state()`.
+3.  Create a new instance of the module.
+4.  Load the saved state into the new instance using `load_state()`.
+5.  Assert that the new instance's internal parameters, data structures, and behavior are consistent with the original state.
+
+These tests ensure the core components can be correctly serialized and deserialized.
 
 ## Future Extensions
 

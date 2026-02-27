@@ -231,3 +231,105 @@ def test_calculate_similarity_euclidean():
 # def test_hdbscan_not_implemented(): # Removed this test
 #     with pytest.raises(NotImplementedError):
 #         Clustering(method='hdbscan_incremental') 
+
+def test_clustering_checkpointing(clustering_setup, caplog):
+    clustering, mock_nf = clustering_setup
+
+    # 1. Process some initial embeddings to get the model fitted and some state populated
+    initial_embeddings = [np.random.rand(TEST_EMBEDDING_DIM).astype(np.float32) for _ in range(TEST_KMEANS_N_CLUSTERS + 5)]
+    for i, emb in enumerate(initial_embeddings):
+        clustering.process_embedding(emb, frame_id=i)
+    
+    assert clustering.kmeans_model_fitted_once
+    # Process a few more to ensure some stats are non-trivial
+    for i in range(5):
+        clustering.process_embedding(np.random.rand(TEST_EMBEDDING_DIM).astype(np.float32), frame_id=100+i)
+
+    # 2. Get the state
+    state = clustering.get_state()
+
+    # 3. Create a new Clustering instance
+    # (Need a new mock_nf for the new clustering instance)
+    new_mock_nf = MockNoveltyFilter()
+    new_clustering = Clustering(
+        novelty_filter=new_mock_nf, # Pass the new mock
+        embedding_dim=TEST_EMBEDDING_DIM + 1, # Intentionally different to ensure load_state corrects it
+        kmeans_n_clusters=TEST_KMEANS_N_CLUSTERS + 1, # Intentionally different
+        kmeans_batch_size=TEST_KMEANS_BATCH_SIZE + 5, # Intentionally different
+        centroid_update_threshold=TEST_CENTROID_UPDATE_THRESHOLD + 0.1, # Intentionally different
+        random_state=1 # Different random state for new model if it were initialized
+    )
+
+    # 4. Load the state into the new instance
+    new_clustering.load_state(state, new_mock_nf) # Pass new_mock_nf again
+
+    # 5. Assertions to check if the state was loaded correctly
+    assert new_clustering.embedding_dim == clustering.embedding_dim
+    assert new_clustering.kmeans_n_clusters == clustering.kmeans_n_clusters
+    assert new_clustering.kmeans_constructor_batch_size == clustering.kmeans_constructor_batch_size
+    assert new_clustering.centroid_update_threshold == clustering.centroid_update_threshold
+    assert new_clustering.kmeans_model_fitted_once == clustering.kmeans_model_fitted_once
+    assert new_clustering.cluster_ids == clustering.cluster_ids
+    
+    # Compare KMeans model state (indirectly via cluster_centers_ and labels_ if possible, or direct comparison)
+    # Direct comparison of sklearn models can be tricky if they aren't identical objects.
+    # For MiniBatchKMeans, comparing cluster_centers_ is a good proxy if fitted.
+    if clustering.kmeans_model_fitted_once:
+        assert np.array_equal(new_clustering.kmeans_model.cluster_centers_, clustering.kmeans_model.cluster_centers_)
+        # MiniBatchKMeans doesn't always store labels_ after partial_fit unless compute_labels=True at init
+        # or predict is called. We rely on predict behavior for assignment.
+
+    assert np.array_equal(new_clustering.cluster_centroids_cache, clustering.cluster_centroids_cache)
+    assert new_clustering.cluster_active == clustering.cluster_active
+    assert new_clustering.initial_embeddings_buffer == clustering.initial_embeddings_buffer
+
+    # Compare cluster_stats (dictionaries of deques)
+    assert new_clustering.cluster_stats.keys() == clustering.cluster_stats.keys()
+    for cid in clustering.cluster_stats:
+        assert new_clustering.cluster_stats[cid]['count'] == clustering.cluster_stats[cid]['count']
+        assert new_clustering.cluster_stats[cid]['last_seen_frame_id'] == clustering.cluster_stats[cid]['last_seen_frame_id']
+        assert list(new_clustering.cluster_stats[cid]['samples']) == list(clustering.cluster_stats[cid]['samples'])
+        assert new_clustering.cluster_stats[cid]['creation_frame_id'] == clustering.cluster_stats[cid]['creation_frame_id']
+
+    # Check behavior: process another embedding
+    test_emb_after_load = np.random.rand(TEST_EMBEDDING_DIM).astype(np.float32)
+    frame_id_after_load = 200
+
+    original_result = clustering.process_embedding(test_emb_after_load, frame_id=frame_id_after_load)
+    new_result = new_clustering.process_embedding(test_emb_after_load, frame_id=frame_id_after_load)
+
+    assert new_result['assigned_cluster_id'] == original_result['assigned_cluster_id']
+    assert new_result['assigned_cluster_idx'] == original_result['assigned_cluster_idx']
+    if original_result['assigned_cluster_centroid'] is not None and new_result['assigned_cluster_centroid'] is not None:
+        assert np.array_equal(new_result['assigned_cluster_centroid'], original_result['assigned_cluster_centroid'])
+    else:
+        assert original_result['assigned_cluster_centroid'] is new_result['assigned_cluster_centroid'] # Both should be None
+    
+    # Check novelty filter interaction (mocked)
+    # If a centroid was updated, the mock_nf in the new_clustering instance should reflect that.
+    # This is harder to test directly without a more complex mock or inspecting mock_nf states deeply.
+    # We trust that if the KMeans model is the same, its decisions and centroid updates will be.
+
+    # Test loading with missing novelty_filter (should log error, not crash)
+    minimal_state = {
+        'embedding_dim': TEST_EMBEDDING_DIM,
+        'kmeans_n_clusters': TEST_KMEANS_N_CLUSTERS,
+        'kmeans_constructor_batch_size': TEST_KMEANS_BATCH_SIZE,
+        'centroid_update_threshold': TEST_CENTROID_UPDATE_THRESHOLD,
+        'kmeans_model_state': clustering.kmeans_model, # A valid KMeans model
+        'cluster_centroids_cache': np.zeros((TEST_KMEANS_N_CLUSTERS, TEST_EMBEDDING_DIM)),
+        'cluster_active': [False] * TEST_KMEANS_N_CLUSTERS,
+        'cluster_ids': [f"KC-{i}" for i in range(TEST_KMEANS_N_CLUSTERS)],
+        'cluster_stats': {f"KC-{i}": {'count': 0, 'last_seen_frame_id': -1, 'samples': deque(), 'creation_frame_id': -1} for i in range(TEST_KMEANS_N_CLUSTERS)},
+        'initial_embeddings_buffer': [],
+        'kmeans_model_fitted_once': False,
+    }
+    # faulty_clustering = Clustering(None, TEST_EMBEDDING_DIM, TEST_KMEANS_N_CLUSTERS, TEST_KMEANS_BATCH_SIZE, TEST_CENTROID_UPDATE_THRESHOLD)
+    # The line above uses None for novelty_filter, which Clustering __init__ expects.
+    # For testing load_state's handling of a missing novelty_filter_instance during load, 
+    # we initialize with a dummy one, then call load_state with novelty_filter_instance=None.
+    dummy_nf_for_init = MockNoveltyFilter()
+    faulty_clustering = Clustering(dummy_nf_for_init, TEST_EMBEDDING_DIM, TEST_KMEANS_N_CLUSTERS, TEST_KMEANS_BATCH_SIZE, TEST_CENTROID_UPDATE_THRESHOLD)
+    
+    faulty_clustering.load_state(minimal_state, novelty_filter_instance=None) # Pass None for novelty_filter to load_state
+    assert any("NoveltyFilter instance was not provided during Clustering.load_state()" in record.message for record in caplog.records if record.levelname == 'ERROR') 

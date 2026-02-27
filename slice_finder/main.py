@@ -17,14 +17,14 @@ import asyncio # Keep for potential future async data bus, though current ZMQ is
 import yaml
 import datetime # Added for timestamps in summary
 import os # Added for creating output directory
+import pickle # Added for checkpointing
 
 from novelty_filter import NoveltyFilter
-from clustering import Clustering # Placeholder
-from slice_lifecycle_manager import SliceLifecycleManager # Added
-# from data_structures import FrameInfo # Placeholder, if needed -- COMMENTING THIS OUT
+from clustering import Clustering
+from slice_lifecycle_manager import SliceLifecycleManager
 
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(name)s - %(module)s - %(message)s')
-logger = logging.getLogger(__name__) # Use a specific logger
+logger = logging.getLogger(__name__)
 
 # Constants for Alerters
 LSH_MISS_STREAK_THRESHOLD = 100  # Frames
@@ -32,6 +32,8 @@ NOVELTY_RATE_WINDOW_SIZE = 500  # Frames
 EXTREME_NOVELTY_HIGH_THRESHOLD = 0.75 # 75%
 EXTREME_NOVELTY_LOW_THRESHOLD = 0.01  # 1%
 INITIAL_WARMUP_FRAMES = 200 # Frames to wait before certain alerts become active
+
+CHECKPOINT_VERSION = 1 # Increment if checkpoint structure changes significantly
 
 def decode_image_from_payload(png_bytes: bytes) -> np.ndarray | None:
     """Decodes PNG bytes into a NumPy HWC array."""
@@ -155,77 +157,187 @@ def finalize_tuning_stats(stats, config):
     except Exception as e:
         logger.error(f"Failed to save tuning summary: {e}")
 
+def save_checkpoint(filepath: str, vision_encoder, novelty_filter, clustering_module, slice_lifecycle_manager, app_frame_count: int):
+    """Saves the state of all relevant modules to a checkpoint file."""
+    if not filepath:
+        logger.warning("Checkpoint filepath not configured. Skipping save.")
+        return
+    
+    try:
+        logger.info(f"Attempting to save checkpoint to {filepath}...")
+        state = {
+            'checkpoint_version': CHECKPOINT_VERSION,
+            'app_state': {
+                'processed_frame_count': app_frame_count,
+            },
+            # VisionEncoder state saving can be added if it becomes stateful
+            # 'vision_encoder_state': vision_encoder.get_state() if hasattr(vision_encoder, 'get_state') else None,
+            'novelty_filter_state': novelty_filter.get_state(),
+            'clustering_module_state': clustering_module.get_state(),
+            'slice_lifecycle_manager_state': slice_lifecycle_manager.get_state()
+        }
+        
+        # Create directory if it doesn't exist
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        
+        with open(filepath, 'wb') as f:
+            pickle.dump(state, f)
+        logger.info(f"Checkpoint successfully saved to {filepath}")
+    except Exception as e:
+        logger.error(f"Failed to save checkpoint to {filepath}: {e}", exc_info=True)
+
+def load_checkpoint(filepath: str, config: dict):
+    """Loads the state from a checkpoint file. Returns loaded modules and app state, or None if failed."""
+    if not filepath or not os.path.exists(filepath):
+        logger.info(f"Checkpoint file not found at {filepath} or path not configured. Starting fresh.")
+        return None
+
+    try:
+        logger.info(f"Attempting to load checkpoint from {filepath}...")
+        with open(filepath, 'rb') as f:
+            state = pickle.load(f)
+
+        if state.get('checkpoint_version') != CHECKPOINT_VERSION:
+            logger.warning(f"Checkpoint version mismatch! Expected {CHECKPOINT_VERSION}, found {state.get('checkpoint_version')}. Attempting to load anyway, but might fail or be inconsistent.")
+
+        app_state = state.get('app_state', {'processed_frame_count': 0})
+        
+        # Initialize modules first (some might be needed by others during load_state)
+        # VisionEncoder (re-init, load state if it were stateful)
+        loaded_vision_encoder = VisionEncoder(
+            model_path=config['encoder_path'],
+            embedding_dim=config['embedding_dim'],
+            preprocess_json_path=config['preprocess_json_path']
+        )
+        # if 'vision_encoder_state' in state and hasattr(loaded_vision_encoder, 'load_state'):
+        # loaded_vision_encoder.load_state(state['vision_encoder_state'])
+        logger.info("VisionEncoder re-initialized (state loading not implemented for VE in this version).")
+
+        # NoveltyFilter
+        loaded_novelty_filter = NoveltyFilter(
+            novelty_threshold=config['novelty_threshold'], # Initial params from config
+            embedding_dim=config['embedding_dim'],
+            num_perm=config.get('novelty_filter_num_perm', 128),
+            lsh_candidate_similarity_threshold=config.get('novelty_filter_lsh_candidate_similarity_threshold', 0.5)
+        )
+        loaded_novelty_filter.load_state(state['novelty_filter_state'])
+        logger.info("NoveltyFilter state loaded.")
+
+        # Clustering (depends on NoveltyFilter instance)
+        loaded_clustering_module = Clustering(
+            novelty_filter=loaded_novelty_filter, # Pass the loaded NF instance
+            embedding_dim=config['embedding_dim'],
+            kmeans_n_clusters=config['kmeans_n_clusters'],
+            kmeans_batch_size=config['kmeans_partial_fit_batch_size'],
+            centroid_update_threshold=config['kmeans_centroid_update_threshold'],
+            random_state=config.get('random_state', 0) # Ensure random_state is available
+        )
+        loaded_clustering_module.load_state(state['clustering_module_state'], novelty_filter_instance=loaded_novelty_filter)
+        logger.info("Clustering module state loaded.")
+
+        # SliceLifecycleManager
+        loaded_slice_lifecycle_manager = SliceLifecycleManager(config=config) # Initialized with current config
+        loaded_slice_lifecycle_manager.load_state(state['slice_lifecycle_manager_state']) # Overrides with stored state
+        logger.info("SliceLifecycleManager state loaded.")
+        
+        logger.info(f"Checkpoint successfully loaded from {filepath}. Resuming from frame {app_state.get('processed_frame_count', 0)}.")
+        return {
+            'vision_encoder': loaded_vision_encoder,
+            'novelty_filter': loaded_novelty_filter,
+            'clustering_module': loaded_clustering_module,
+            'slice_lifecycle_manager': loaded_slice_lifecycle_manager,
+            'app_frame_count': app_state.get('processed_frame_count', 0)
+        }
+    except Exception as e:
+        logger.error(f"Failed to load checkpoint from {filepath}: {e}. Starting fresh.", exc_info=True)
+        return None
+
 def main_loop(config):
-    context = zmq.Context()
+    context = None
     frame_subscriber = None
-    debug_viz_publisher = None # Added for visualization
-    slice_lifecycle_manager = None # Initialize to None for finally block check
-    processed_frame_count = 0 
+    debug_viz_publisher = None
+    slice_lifecycle_manager = None
+    processed_frame_count = 0
 
     tuning_stats = initialize_tuning_stats(config)
     
-    # Alerter state variables
     lsh_miss_streak_count = 0
-    recent_novelty_flags = [] # For sliding window novelty rate
+    recent_novelty_flags = []
+    last_checkpoint_time = time.time()
+    checkpoint_data = None
 
-    try:
-        # Initialize Vision Encoder
-        logger.info("Initializing Vision Encoder...")
-        try:
-            vision_encoder = VisionEncoder(
-                model_path=config['encoder_path'],
-                embedding_dim=config['embedding_dim'],
-                preprocess_json_path=config['preprocess_json_path']
-            )
-            logger.info(f"Vision Encoder initialized successfully with model: {config['encoder_path']}")
-        except FileNotFoundError as e:
-            logger.error(f"Failed to initialize VisionEncoder: {e}. Ensure model and preprocess files exist.")
-            logger.error("Please run scripts/download_model.py if you haven't already.")
-            return 
-        except Exception as e:
-            logger.error(f"An unexpected error occurred during VisionEncoder initialization: {e}", exc_info=True)
-            return
+    try: # Outer try block starts here
+        context = zmq.Context()
+        
+        checkpoint_path = config.get('checkpoint_path')
+        if checkpoint_path:
+            logger.info(f"Attempting to load checkpoint from: {checkpoint_path}")
+            checkpoint_data = load_checkpoint(checkpoint_path, config)
 
-        # Initialize Novelty Filter
-        logger.info("Initializing Novelty Filter...")
-        try:
-            novelty_filter = NoveltyFilter(
-                novelty_threshold=config['novelty_threshold'],
-                embedding_dim=config['embedding_dim'],
-                num_perm=config.get('novelty_filter_num_perm', 128),
-                lsh_candidate_similarity_threshold=config.get('novelty_filter_lsh_candidate_similarity_threshold', 0.5)
-            )
-            logger.info("Novelty Filter initialized successfully.")
-        except Exception as e:
-            logger.error(f"An unexpected error occurred during NoveltyFilter initialization: {e}", exc_info=True)
-            return
+        if checkpoint_data:
+            logger.info("Resuming from checkpoint.")
+            vision_encoder = checkpoint_data['vision_encoder']
+            novelty_filter = checkpoint_data['novelty_filter']
+            clustering_module = checkpoint_data['clustering_module']
+            slice_lifecycle_manager = checkpoint_data['slice_lifecycle_manager'] # Ensure this is assigned here
+            processed_frame_count = checkpoint_data['app_frame_count']
+            tuning_stats["overall_stats"]["total_frames_processed"] = processed_frame_count
+        else:
+            logger.info("No checkpoint loaded or failed to load. Initializing modules from scratch.")
+            processed_frame_count = 0
+            logger.info("Initializing Vision Encoder...")
+            try:
+                vision_encoder = VisionEncoder(
+                    model_path=config['encoder_path'],
+                    embedding_dim=config['embedding_dim'],
+                    preprocess_json_path=config['preprocess_json_path']
+                )
+                logger.info(f"Vision Encoder initialized successfully with model: {config['encoder_path']}")
+            except FileNotFoundError as e:
+                logger.error(f"Failed to initialize VisionEncoder: {e}. Ensure model and preprocess files exist.")
+                logger.error("Please run scripts/download_model.py if you haven't already.")
+                return 
+            except Exception as e:
+                logger.error(f"An unexpected error occurred during VisionEncoder initialization: {e}", exc_info=True)
+                return
 
-        # Initialize Clustering module
-        logger.info("Initializing Clustering module...")
-        try:
-            clustering_module = Clustering(
-                novelty_filter=novelty_filter,
-                embedding_dim=config['embedding_dim'],
-                kmeans_n_clusters=config['kmeans_n_clusters'],
-                kmeans_batch_size=config['kmeans_partial_fit_batch_size'],
-                centroid_update_threshold=config['kmeans_centroid_update_threshold'],
-                random_state=0 
-            )
-            logger.info("Clustering module initialized successfully.")
-        except Exception as e:
-            logger.error(f"Failed to initialize Clustering module: {e}")
-            return
+            logger.info("Initializing Novelty Filter...")
+            try:
+                novelty_filter = NoveltyFilter(
+                    novelty_threshold=config['novelty_threshold'],
+                    embedding_dim=config['embedding_dim'],
+                    num_perm=config.get('novelty_filter_num_perm', 128),
+                    lsh_candidate_similarity_threshold=config.get('novelty_filter_lsh_candidate_similarity_threshold', 0.5)
+                )
+                logger.info("Novelty Filter initialized successfully.")
+            except Exception as e:
+                logger.error(f"An unexpected error occurred during NoveltyFilter initialization: {e}", exc_info=True)
+                return
 
-        # Initialize Slice Lifecycle Manager
-        logger.info("Initializing Slice Lifecycle Manager...")
-        try:
-            slice_lifecycle_manager = SliceLifecycleManager(config=config)
-            logger.info("Slice Lifecycle Manager initialized successfully.")
-        except Exception as e:
-            logger.error(f"Failed to initialize Slice Lifecycle Manager: {e}", exc_info=True)
-            return
+            logger.info("Initializing Clustering module...")
+            try:
+                clustering_module = Clustering(
+                    novelty_filter=novelty_filter,
+                    embedding_dim=config['embedding_dim'],
+                    kmeans_n_clusters=config['kmeans_n_clusters'],
+                    kmeans_batch_size=config['kmeans_partial_fit_batch_size'],
+                    centroid_update_threshold=config['kmeans_centroid_update_threshold'],
+                    random_state=0 
+                )
+                logger.info("Clustering module initialized successfully.")
+            except Exception as e:
+                logger.error(f"Failed to initialize Clustering module: {e}")
+                return
 
-        # Setup ZMQ subscriber for incoming frames
+            logger.info("Initializing Slice Lifecycle Manager...")
+            try:
+                slice_lifecycle_manager = SliceLifecycleManager(config=config) # Ensure this is assigned here
+                logger.info("Slice Lifecycle Manager initialized successfully.")
+            except Exception as e:
+                logger.error(f"Failed to initialize Slice Lifecycle Manager: {e}", exc_info=True)
+                return
+
+        # Setup ZMQ subscriber for incoming frames (must be after context is initialized)
         frame_source_url = config.get('stream_address', 'tcp://127.0.0.1:15556')
         frame_subscriber = context.socket(zmq.SUB)
         logger.info(f"Connecting to frame source at {frame_source_url}...")
@@ -242,15 +354,15 @@ def main_loop(config):
         else:
             logger.warning("`debug_viz_pub_url` not found in config. Debug visualization stream will be disabled.")
 
+        # last_log_time was initialized before try, or re-init here if needed
+        # Re-initialize last_log_time here as it's part of the loop state that might not be set if try fails early
         last_log_time = time.time()
-        manifest_emitted_this_frame_flag = False # Flag to track manifest emission for debug payload
-
+        
         while True:
-            manifest_emitted_this_frame_flag = False # Reset for each frame
-            frame_id = "N/A_pre_recv" # Initialize frame_id for logging in case of recv error
+            manifest_emitted_this_frame_flag = False
+            frame_id = "N/A_pre_recv"
             try:
                 frame_payload = frame_subscriber.recv_pyobj(flags=zmq.NOBLOCK) 
-                # Increment total_frames_processed immediately after a payload is received
                 tuning_stats["overall_stats"]["total_frames_processed"] += 1
                 
                 frame_id = frame_payload.get("frame_id", "N/A")
@@ -271,32 +383,27 @@ def main_loop(config):
                     continue
                 
                 logger.debug(f"Frame {frame_id} decoded to HWC shape: {image_hwc.shape}")
-
                 embedding = vision_encoder.embed(image_hwc)
                 logger.info(f"Frame {frame_id}: Generated embedding of shape {embedding.shape}")
 
-                # is_novel, nearest_novelty_cluster_id, frame_distance, lsh_candidates = novelty_filter.check_novelty(embedding)
-                # Expecting check_novelty to return: is_novel, nearest_kc_id, min_dist_to_kc, lsh_candidates_list
                 novelty_results = novelty_filter.check_novelty(embedding)
                 is_novel = novelty_results['is_novel']
-                nearest_novelty_cluster_id = novelty_results['nearest_known_cluster_id'] # KC-id
+                nearest_novelty_cluster_id = novelty_results['nearest_known_cluster_id']
                 frame_distance = novelty_results['min_jaccard_distance_to_known']
-                lsh_candidates_list = novelty_results['lsh_candidate_keys'] # list of KC-ids
+                lsh_candidates_list = novelty_results['lsh_candidate_keys']
                 
-                # Update Novelty Filter performance stats
                 tuning_stats["novelty_filter_performance"]["lsh_queries_count"] += 1
-                if lsh_candidates_list is not None: # Ensure it's not None
+                if lsh_candidates_list is not None:
                     tuning_stats["novelty_filter_performance"]["lsh_total_candidates_returned"] += len(lsh_candidates_list)
-                    if not lsh_candidates_list: # Empty list means zero candidates
+                    if not lsh_candidates_list:
                         tuning_stats["novelty_filter_performance"]["lsh_queries_with_zero_candidates"] += 1
                         lsh_miss_streak_count += 1
                     else:
-                        lsh_miss_streak_count = 0 # Reset streak if candidates found
-                else: # lsh_candidates_list is None (should not happen if NF is robust)
+                        lsh_miss_streak_count = 0
+                else:
                     logger.warning(f"Frame {frame_id}: LSH candidates list was None from NoveltyFilter.")
                     tuning_stats["novelty_filter_performance"]["lsh_queries_with_zero_candidates"] += 1
                     lsh_miss_streak_count += 1
-
 
                 if is_novel and frame_distance is not None:
                     tuning_stats["novelty_filter_performance"]["jaccard_distances_novel"].append(frame_distance)
@@ -309,18 +416,15 @@ def main_loop(config):
                 elif is_novel and frame_distance is not None:
                      log_msg_novelty += f", MinDistToKnown={frame_distance:.4f}"
                 logger.info(log_msg_novelty)
-                if lsh_candidates_list is not None: # Log LSH candidates if available
+                if lsh_candidates_list is not None:
                     logger.debug(f"Frame {frame_id}: LSH query for candidates returned: {lsh_candidates_list} (count: {len(lsh_candidates_list)})")
 
-
-                # Alerter: LSH Miss Streak
                 if processed_frame_count > INITIAL_WARMUP_FRAMES and lsh_miss_streak_count >= LSH_MISS_STREAK_THRESHOLD:
                     logger.warning(f"ALERT: LSH has returned 0 candidates for {lsh_miss_streak_count} consecutive queries. "
                                    f"Consider lowering `novelty_filter_lsh_candidate_similarity_threshold` (current: {config.get('novelty_filter_lsh_candidate_similarity_threshold')}).")
                     tuning_stats["alerter_triggered_counts"]["lsh_miss_streak"] += 1
-                    lsh_miss_streak_count = 0 # Reset after alerting to avoid spamming logs
+                    lsh_miss_streak_count = 0
 
-                # Alerter: Extreme Novelty Rates
                 recent_novelty_flags.append(is_novel)
                 if len(recent_novelty_flags) > NOVELTY_RATE_WINDOW_SIZE:
                     recent_novelty_flags.pop(0)
@@ -331,24 +435,21 @@ def main_loop(config):
                         logger.warning(f"ALERT: Novelty rate in the last {NOVELTY_RATE_WINDOW_SIZE} frames is {current_novelty_rate:.2%}, which is >= {EXTREME_NOVELTY_HIGH_THRESHOLD:.0%}. "
                                        f"`novelty_threshold` (current: {config['novelty_threshold']}) might be too low or major sustained scene changes occurring.")
                         tuning_stats["alerter_triggered_counts"]["extreme_novelty_high_rate"] += 1
-                        recent_novelty_flags = [] # Reset window after alert to avoid spam
+                        recent_novelty_flags = []
                     elif current_novelty_rate <= EXTREME_NOVELTY_LOW_THRESHOLD:
                         logger.warning(f"ALERT: Novelty rate in the last {NOVELTY_RATE_WINDOW_SIZE} frames is {current_novelty_rate:.2%}, which is <= {EXTREME_NOVELTY_LOW_THRESHOLD:.0%}. "
                                        f"`novelty_threshold` (current: {config['novelty_threshold']}) might be too high.")
                         tuning_stats["alerter_triggered_counts"]["extreme_novelty_low_rate"] += 1
-                        recent_novelty_flags = [] # Reset window
+                        recent_novelty_flags = []
 
                 if is_novel:
                     tuning_stats["overall_stats"]["novel_frames_count"] += 1
                 
-                # Clustering and SLM
-                # assigned_kc_id, assigned_kc_centroid, assigned_kc_idx, centroid_updated_in_nf = clustering_module.process_embedding(embedding, frame_id)
-                # Expecting: assigned_kc_id, assigned_kc_centroid, assigned_kc_idx, was_centroid_updated_in_novelty_filter
                 cluster_results = clustering_module.process_embedding(embedding, frame_id)
                 assigned_kc_id = cluster_results['assigned_cluster_id']
                 assigned_kc_centroid = cluster_results['assigned_cluster_centroid']
                 assigned_kc_idx = cluster_results['assigned_cluster_idx']
-                centroid_updated_in_nf = cluster_results.get('was_centroid_updated_in_novelty_filter', False) # Default if key missing
+                centroid_updated_in_nf = cluster_results.get('was_centroid_updated_in_novelty_filter', False)
 
                 if centroid_updated_in_nf:
                      tuning_stats["clustering_performance"]["kmeans_centroid_updates_to_novelty_filter"] += 1
@@ -360,60 +461,62 @@ def main_loop(config):
                     if assigned_kc_id == "KC_BUFFERING":
                         logger.debug(f"Frame {frame_id}: Clustering module is buffering initial embeddings.")
                         tuning_stats["clustering_performance"]["kmeans_buffer_count"] += 1
-                    else: # Actual assignment
+                    else:
                         tuning_stats["clustering_performance"]["kmeans_assigned_count"] += 1
                         tuning_stats["clustering_performance"]["active_kmeans_cluster_ids"].add(assigned_kc_id)
                         logger.info(f"Frame {frame_id}: Clustering: Embedding assigned to KMeans cluster {assigned_kc_id} (idx {assigned_kc_idx}).")
                         
-                        slice_lifecycle_manager.process_frame_info(
-                            frame_id=frame_id,
-                            timestamp=timestamp,
-                            embedding=embedding,
-                            assigned_kmeans_cluster_id=assigned_kc_id,
-                            is_novel_vs_kmeans=is_novel, # This might need review: is it novelty w.r.t LSH or KMeans?
-                            distance_to_nearest_kmeans_centroid=frame_distance # This is LSH dist, not KMeans dist. SLM might need actual KMeans dist.
-                        )
+                        # Ensure slice_lifecycle_manager is initialized before use
+                        if slice_lifecycle_manager is None:
+                            logger.error("SliceLifecycleManager not initialized before use in main loop. This should not happen.")
+                        else:
+                            slice_lifecycle_manager.process_frame_info(
+                                frame_id=frame_id,
+                                timestamp=timestamp,
+                                embedding=embedding,
+                                assigned_kmeans_cluster_id=assigned_kc_id,
+                                is_novel_vs_kmeans=is_novel, 
+                                distance_to_nearest_kmeans_centroid=frame_distance 
+                            )
+                            candidate_data = slice_lifecycle_manager.active_slice_candidates.get(assigned_kc_id)
+                            if candidate_data:
+                                slice_candidate_id_for_debug = candidate_data['unique_slice_id']
+                                slice_candidate_sample_count_for_debug = candidate_data['current_sample_count']
 
-                        candidate_data = slice_lifecycle_manager.active_slice_candidates.get(assigned_kc_id)
-                        if candidate_data:
-                            slice_candidate_id_for_debug = candidate_data['unique_slice_id']
-                            slice_candidate_sample_count_for_debug = candidate_data['current_sample_count']
-
-                        newly_ready_manifests = slice_lifecycle_manager.get_ready_manifests()
-                        if newly_ready_manifests:
-                            manifest_emitted_this_frame_flag = True
-                            for manifest in newly_ready_manifests:
-                                tuning_stats["overall_stats"]["slices_emitted_count"] += 1
-                                slice_detail = {
-                                    "slice_id": manifest.get('slice_id'),
-                                    "emitted_at_frame_id": frame_id,
-                                    "emitted_at_processed_frame_count": processed_frame_count,
-                                    "kmeans_cluster_id_origin": manifest.get('slice_metadata', {}).get('kmeans_cluster_id'),
-                                    "total_samples_in_slice": manifest.get('slice_metadata', {}).get('total_samples_in_slice_at_emission')
-                                }
-                                tuning_stats["slice_lifecycle_summary"]["emitted_slices_details"].append(slice_detail)
-                                
-                                logger.info(f"\n{'*' * 20} SLICE READY! {'*' * 20}")
-                                logger.info(f"Manifest for Slice ID: {manifest['slice_id']}")
-                                if manifest.get('slice_metadata'):
-                                    logger.info(f"  Total samples in manifest: {manifest['slice_metadata'].get('total_samples_in_slice_at_emission', 'N/A')}")
-                                    logger.info(f"  KMeans Cluster ID: {manifest['slice_metadata'].get('kmeans_cluster_id', 'N/A')}")
-                                logger.info(f"{'*' * 55}\n")
-                                logger.debug(f"Manifest content for {manifest['slice_id']}: {json.dumps(manifest, indent=2)}")
+                            newly_ready_manifests = slice_lifecycle_manager.get_ready_manifests()
+                            if newly_ready_manifests:
+                                manifest_emitted_this_frame_flag = True
+                                for manifest in newly_ready_manifests:
+                                    tuning_stats["overall_stats"]["slices_emitted_count"] += 1
+                                    slice_detail = {
+                                        "slice_id": manifest.get('slice_id'),
+                                        "emitted_at_frame_id": frame_id,
+                                        "emitted_at_processed_frame_count": processed_frame_count,
+                                        "kmeans_cluster_id_origin": manifest.get('slice_metadata', {}).get('kmeans_cluster_id'),
+                                        "total_samples_in_slice": manifest.get('slice_metadata', {}).get('total_samples_in_slice_at_emission')
+                                    }
+                                    tuning_stats["slice_lifecycle_summary"]["emitted_slices_details"].append(slice_detail)
+                                    
+                                    logger.info(f"\n{'*' * 20} SLICE READY! {'*' * 20}")
+                                    logger.info(f"Manifest for Slice ID: {manifest['slice_id']}")
+                                    if manifest.get('slice_metadata'):
+                                        logger.info(f"  Total samples in manifest: {manifest['slice_metadata'].get('total_samples_in_slice_at_emission', 'N/A')}")
+                                        logger.info(f"  KMeans Cluster ID: {manifest['slice_metadata'].get('kmeans_cluster_id', 'N/A')}")
+                                    logger.info(f"{'*' * 55}\n")
+                                    logger.debug(f"Manifest content for {manifest['slice_id']}: {json.dumps(manifest, indent=2)}")
                 elif assigned_kc_id == "KC_ERROR_SHAPE":
                     tuning_stats["clustering_performance"]["kmeans_error_shape_count"] += 1
                     logger.error(f"Frame {frame_id}: Clustering module returned: {assigned_kc_id}. No SLM processing.")
                 elif assigned_kc_id == "KC_ERROR_FIT":
                     tuning_stats["clustering_performance"]["kmeans_error_fit_count"] += 1
                     logger.error(f"Frame {frame_id}: Clustering module returned: {assigned_kc_id}. No SLM processing.")
-                else: # Other errors or None
+                else: 
                      logger.error(f"Frame {frame_id}: Clustering module returned an unexpected ID: {assigned_kc_id}. No SLM processing.")
 
-                # Publish debug visualization payload
                 if debug_viz_publisher and png_bytes:
                     debug_payload = {
                         "frame_id": frame_id,
-                        "png_bytes": png_bytes, # Sending original bytes
+                        "png_bytes": png_bytes,
                         "timestamp": timestamp,
                         "is_novel": is_novel,
                         "lsh_nearest_cluster_id": nearest_novelty_cluster_id,
@@ -427,18 +530,34 @@ def main_loop(config):
                     }
                     debug_viz_publisher.send_pyobj(debug_payload)
 
-                processed_frame_count += 1 # This counter is for frames that make it through major processing steps
+                processed_frame_count += 1
 
-            except zmq.Again: # Non-blocking receive timed out
+                checkpoint_interval = config.get('checkpoint_interval', 0)
+                if checkpoint_interval > 0 and (time.time() - last_checkpoint_time > checkpoint_interval):
+                    if vision_encoder and novelty_filter and clustering_module and slice_lifecycle_manager:
+                        save_checkpoint(
+                            config.get('checkpoint_path'),
+                            vision_encoder, 
+                            novelty_filter, 
+                            clustering_module, 
+                            slice_lifecycle_manager,
+                            processed_frame_count
+                        )
+                        last_checkpoint_time = time.time()
+                    else:
+                        logger.warning("Skipping checkpoint save because one or more core modules are not initialized.")
+
+            except zmq.Again:
                 current_time = time.time()
-                if current_time - last_log_time > 10: # Log a heartbeat every 10 seconds if no frames
+                if current_time - last_log_time > 10:
                     logger.info(f"Still alive. Processed {processed_frame_count} frames so far. Waiting for new frames...")
                     last_log_time = current_time
                 time.sleep(0.01) 
                 continue 
             except Exception as e:
                 logger.error(f"Error in main processing loop for frame {frame_id}: {e}", exc_info=True)
-                time.sleep(1) 
+                time.sleep(1)
+                continue
 
     except KeyboardInterrupt:
         logger.info("Slice-Finder shutting down due to KeyboardInterrupt...")
@@ -449,18 +568,17 @@ def main_loop(config):
         if frame_subscriber:
             frame_subscriber.close()
             logger.info("Frame subscriber closed.")
-        if debug_viz_publisher: # Added cleanup
+        if debug_viz_publisher:
             debug_viz_publisher.close()
             logger.info("Debug visualization publisher closed.")
         if slice_lifecycle_manager: 
-            slice_lifecycle_manager.log_emitted_manifest_summary() # Added call
+            slice_lifecycle_manager.log_emitted_manifest_summary()
         if context:
             context.term()
             logger.info("ZMQ context terminated.")
         logger.info(f"Total frames processed in this session: {processed_frame_count}")
         logger.info("Slice-Finder stopped.")
 
-    # Finalize and save tuning stats
     logger.info("Finalizing and saving tuning summary...")
     finalize_tuning_stats(tuning_stats, config)
     logger.info("Shutdown complete.")

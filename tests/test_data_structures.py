@@ -3,6 +3,7 @@ import numpy as np
 from dataclasses import asdict
 import json
 import time # For timestamps
+import datetime
 
 from slice_finder.data_structures import (
     # CentroidInfo, # Obsolete from this test file perspective
@@ -40,7 +41,7 @@ def test_slice_manifest_creation_defaults():
         slice_id="S-test-default",
         cluster_id="KC-default",
         schema_version=1,
-        timestamp_utc_emitted=datetime.datetime.utcnow().isoformat(),
+        timestamp_utc_emitted=datetime.datetime.now(datetime.UTC).isoformat(),
         first_frame_id="f0",
         first_frame_timestamp=100.0,
         last_frame_id_in_slice_at_emission="f0",
@@ -59,7 +60,7 @@ def test_slice_manifest_creation_defaults():
     assert manifest.metadata.revision_number == 0
 
 def test_slice_manifest_creation_custom():
-    ts_emitted = datetime.datetime.utcnow().isoformat()
+    ts_emitted = datetime.datetime.now(datetime.UTC).isoformat()
     hyper_params_dict = {"lr": 0.005, "epochs": 50}
     misc_props_dict = {"source_video": "gameplay.mp4"}
 
@@ -94,7 +95,7 @@ def test_slice_manifest_creation_custom():
 def test_slice_manifest_serialization_to_dict():
     meta = SliceManifestMetadata(
         slice_id="S-serial", cluster_id="KC-serial", schema_version=1, 
-        timestamp_utc_emitted=datetime.datetime.utcnow().isoformat(),
+        timestamp_utc_emitted=datetime.datetime.now(datetime.UTC).isoformat(),
         first_frame_id="fs0", first_frame_timestamp=1.0,
         last_frame_id_in_slice_at_emission="fs1", last_frame_timestamp_in_slice_at_emission=2.0,
         hyperparameters={"lr": 0.01}
@@ -129,9 +130,6 @@ def test_slice_ready_json_schema_exists():
     # Check for a key from the new structure, e.g., metadata
     # TODO: Update SLICE_READY_JSON_SCHEMA to match the new SliceManifest structure
     # assert "metadata" in SLICE_READY_JSON_SCHEMA["properties"] # Commented out for now
-
-# Need to import datetime for the tests
-import datetime
 
 # If jsonschema were used:
 # def test_manifest_conforms_to_schema():
